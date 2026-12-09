@@ -4,11 +4,12 @@ name: Dependabot auto-merge
 # waits for the required checks in the branch ruleset, so a failing update
 # is never merged. Major updates are left for a human.
 #
-# pull_request_target is used because Dependabot PRs get a read-only token
-# under pull_request. This workflow never checks out or runs PR code.
+# Uses pull_request (not pull_request_target): GitHub lets a workflow raise
+# the token's permissions for Dependabot PRs with the permissions key below.
+# This workflow never checks out or runs PR code.
 
 on:
-  pull_request_target:
+  pull_request:
 
 permissions: {}
 
@@ -21,9 +22,8 @@ jobs:
       contents: write
       pull-requests: write
     steps:
-      # TODO: pin to a full commit SHA (see deploy.yml).
       - id: metadata
-        uses: dependabot/fetch-metadata@TODO-PIN-SHA # v2 (confirm latest major)
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Enable auto-merge for patch and minor updates

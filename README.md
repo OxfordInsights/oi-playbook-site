@@ -61,7 +61,7 @@ Other environment variables used by the scripts:
 
 `.github/workflows/deploy.yml` runs hourly (minute 17), on pushes to `main`, and manually (with an `allow_shrink` option). If the share has been revoked, the holding site is deployed and then the run fails on purpose, so that owners are emailed. `staleness.yml` fails if the live site is more than 26 hours old. `ci.yml` runs the tests on pull requests.
 
-Before go-live, pin the actions to commit SHAs. Placeholders marked `TODO-PIN-SHA` are in each workflow.
+Actions are pinned to full commit SHAs (version in the comment). Dependabot proposes updates weekly.
 
 ## Go-live steps
 

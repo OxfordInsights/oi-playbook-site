@@ -16,11 +16,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      # TODO: pin to full commit SHAs (see deploy.yml).
-      - uses: actions/checkout@TODO-PIN-SHA # v5 (confirm latest major)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@TODO-PIN-SHA # v5 (confirm latest major)
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           package-manager-cache: false

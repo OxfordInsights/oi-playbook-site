@@ -32,13 +32,11 @@ jobs:
       deploy: ${{ steps.build.outputs.deploy }}
       withdrawn: ${{ steps.build.outputs.withdrawn }}
     steps:
-      # TODO: pin every action below to a full commit SHA before go-live.
-      # Look each tag up with: gh api repos/<owner>/<repo>/git/refs/tags/<tag> --jq .object.sha
       # (annotated tags: follow object.url to get the commit). Dependabot then keeps them current.
-      - uses: actions/checkout@TODO-PIN-SHA # v5 (confirm latest major)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@TODO-PIN-SHA # v5 (confirm latest major)
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           package-manager-cache: false # no shared caches
@@ -57,7 +55,7 @@ jobs:
           ALLOW_SHRINK: ${{ inputs.allow_shrink && '1' || '' }}
       - name: Upload site
         if: steps.build.outputs.deploy == 'true'
-        uses: actions/upload-pages-artifact@TODO-PIN-SHA # v4 (confirm latest major)
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: dist
           retention-days: 1
@@ -75,7 +73,7 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@TODO-PIN-SHA # v4 (confirm latest major)
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
   # Runs after the holding site is live. Failing here sends the failure email.
   alert-withdrawn:
