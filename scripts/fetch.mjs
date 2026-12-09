@@ -385,68 +385,94 @@ export async function localiseMedia(markdown, where = "") {
 
 // ---------------------------------------------------------------- main
 
-async function main() {
-  if (!config.shareId || config.shareId.startsWith("REPLACE")) {
-    throw new Error("No shareId set. Set OUTLINE_SHARE_ID or shareId in site.config.json.");
-  }
-  if (!/^[A-Za-z0-9_-]{1,80}$/.test(config.shareId)) throw new Error("shareId has unexpected characters.");
-  if (!/^https:\/\//.test(base) && !ALLOW_HTTP) throw new Error("outlineBaseUrl must be https.");
-  console.log(`Fetching share ${config.shareId} from ${base}`);
-  await rm(CACHE, { recursive: true, force: true });
-  await mkdir(MEDIA, { recursive: true });
-
+// Fetches one share. Returns null if Outline says the share is gone.
+async function fetchShare(entry) {
   let share;
   try {
-    share = await api("shares.info", { id: config.shareId });
+    share = await api("shares.info", { id: entry.id });
   } catch (err) {
     if (isWithdrawn(err)) {
-      // Share revoked: fail closed. Publish a holding page, not stale content.
-      console.error(`::error::Outline share is no longer available (HTTP ${err.status}). Building the holding site.`);
-      await writeFile(
-        path.join(CACHE, "content.json"),
-        JSON.stringify({ withdrawn: true, fetchedAt: new Date().toISOString(), shareId: config.shareId, reason: `HTTP ${err.status}` }, null, 2)
-      );
-      setOutput("withdrawn", "true");
-      summary(`### Content withdrawn\nOutline returned HTTP ${err.status} for the share. A holding site will be deployed and this run will fail.`);
-      return;
+      console.warn(`  ! share ${entry.id} is withdrawn (HTTP ${err.status})`);
+      return { withdrawn: true, id: entry.id, reason: `HTTP ${err.status}` };
     }
     throw err;
   }
-  setOutput("withdrawn", "false");
-  if (!share.sharedTree) throw new Error("Share has no document tree. Is it a collection share with child documents?");
-
-  // A collection share's tree root is the collection itself; a document share's
-  // root is a document that should also be published.
-  const isCollection = !!share.collection && !share.document;
-  const roots = isCollection ? share.sharedTree.children : [share.sharedTree];
-  const nodes = flatten(roots);
-  console.log(`  ${nodes.length} documents in share`);
-
+  if (!share.sharedTree || !share.collection) throw new Error(`Share ${entry.id} is not a collection share with a document tree.`);
+  const nodes = flatten(share.sharedTree.children);
+  console.log(`  ${share.collection.name}: ${nodes.length} documents`);
   const documents = await mapLimit(nodes, CONCURRENCY, async (node) => {
-    const doc = await api("documents.info", { id: node.id, shareId: config.shareId });
+    const doc = await api("documents.info", { id: node.id, shareId: entry.id });
     const title = doc.title || node.title || "Untitled";
-    const text = await localiseMedia(doc.text ?? "", title);
     return {
       id: node.id,
+      shareId: entry.id,
       parentId: node.parentId,
       urlId: doc.urlId ?? urlIdFromUrl(node.url),
       title,
       updatedAt: doc.updatedAt ?? null,
-      text,
+      text: await localiseMedia(doc.text ?? "", `${share.collection.name} / ${title}`),
     };
   });
-
-  const collectionDescription = share.collection?.description
-    ? await localiseMedia(share.collection.description, "collection description")
+  const description = share.collection.description
+    ? await localiseMedia(share.collection.description, `${share.collection.name} description`)
     : "";
-
-  const content = {
-    fetchedAt: new Date().toISOString(),
-    shareId: config.shareId,
-    collection: share.collection
-      ? { name: share.collection.name, description: collectionDescription, urlId: share.collection.urlId ?? null }
-      : null,
+  return {
+    section: {
+      id: entry.id,
+      slug: entry.slug ?? null,
+      name: share.collection.name || "Untitled",
+      description,
+      urlId: share.collection.urlId ?? null,
+    },
     order: nodes.map((n) => n.id),
+    documents,
+  };
+}
+
+async function main() {
+  const ids = config.shares.map((x) => x.id);
+  if (!ids.length || ids.some((id) => id.startsWith("REPLACE"))) {
+    throw new Error("No shareId set. Set OUTLINE_SHARE_ID or shares in site.config.json.");
+  }
+  if (ids.some((id) => !/^[A-Za-z0-9_-]{1,80}$/.test(id))) throw new Error("shareId has unexpected characters.");
+  if (new Set(ids).size !== ids.length) throw new Error("Duplicate share ids in config.");
+  if (config.shares.some((x) => x.slug !== undefined && !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(x.slug))) throw new Error("Share slugs must be lower-case words joined by hyphens.");
+  if (!/^https:\/\//.test(base) && !ALLOW_HTTP) throw new Error("outlineBaseUrl must be https.");
+  console.log(`Fetching ${ids.length} share(s) from ${base}`);
+  await rm(CACHE, { recursive: true, force: true });
+  await mkdir(MEDIA, { recursive: true });
+
+  // Sequential per share (documents within a share run in parallel). Any error
+  // other than "share is gone" stops the run before anything is written.
+  const results = [];
+  for (const entry of config.shares) results.push(await fetchShare(entry));
+  const live = results.filter((r) => !r.withdrawn);
+  const gone = results.filter((r) => r.withdrawn).map((r) => ({ id: r.id, reason: r.reason }));
+
+  if (!live.length) {
+    // Every share is gone: fail closed. Publish a holding page, not stale content.
+    console.error("::error::Every Outline share is withdrawn. Building the holding site.");
+    await writeFile(
+      path.join(CACHE, "content.json"),
+      JSON.stringify({ withdrawn: true, fetchedAt: new Date().toISOString(), shares: gone, reason: gone[0]?.reason }, null, 2)
+    );
+    setOutput("withdrawn", "true");
+    summary("### Content withdrawn\nOutline no longer serves any of the shares. A holding site will be deployed and this run will fail.");
+    return;
+  }
+  setOutput("withdrawn", "false");
+  if (gone.length) {
+    console.error(`::warning::${gone.length} share(s) withdrawn and dropped: ${gone.map((g) => g.id).join(", ")}`);
+    summary(`### Shares dropped\n${gone.map((g) => `- ${g.id} (${g.reason})`).join("\n")}`);
+  }
+
+  const documents = live.flatMap((r) => r.documents);
+  const content = {
+    version: 2,
+    fetchedAt: new Date().toISOString(),
+    sections: live.map((r) => r.section),
+    withdrawnShares: gone,
+    order: live.flatMap((r) => r.order),
     documents,
   };
 

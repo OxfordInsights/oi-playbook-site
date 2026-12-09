@@ -3,7 +3,15 @@
   "organisation": "Oxford Insights",
   "siteUrl": "https://playbook.oxfordinsights.com",
   "outlineBaseUrl": "https://oxfordinsights.getoutline.com",
-  "shareId": "REPLACE-WITH-PUBLIC-SHARE-ID",
+  "intro": "How Oxford Insights works: our methods, roles and practicalities.",
+  "shares": [
+    { "id": "9d864c08-2a9b-4de4-bafc-ccf33ac73215" },
+    { "id": "ff4126e0-1ad5-4152-bed9-686873430ff8" },
+    { "id": "5fc8094f-037b-4935-9b68-6eca502c3899" },
+    { "id": "940abe67-2173-4aa2-b05b-85c7e202a1bb" },
+    { "id": "cf0e7856-233b-49c4-a33b-db4d62d62eba" },
+    { "id": "3d1add8a-8cee-40ec-a96d-a44ceaac59dd" }
+  ],
   "minPages": 3,
   "allowIndexing": false,
   "footerLinks": [

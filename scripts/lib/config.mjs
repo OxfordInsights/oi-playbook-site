@@ -8,10 +8,15 @@ export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "
 // without editing config.
 export function loadConfig() {
   const file = JSON.parse(readFileSync(path.join(ROOT, "site.config.json"), "utf8"));
+  // One public Outline share per section, in display order. OUTLINE_SHARE_ID
+  // (one id, or a comma-separated list) replaces the file's list, for tests.
+  const envIds = (process.env.OUTLINE_SHARE_ID || "").split(",").map((x) => x.trim()).filter(Boolean);
+  const shares = envIds.length ? envIds.map((id) => ({ id })) : (file.shares ?? []).map((x) => ({ ...x }));
+  delete file.shareId;
   return {
     ...file,
+    shares,
     outlineBaseUrl: process.env.OUTLINE_BASE_URL || file.outlineBaseUrl,
-    shareId: process.env.OUTLINE_SHARE_ID || file.shareId,
     siteUrl: (process.env.SITE_URL || file.siteUrl).replace(/\/$/, ""),
     minPages: Number(process.env.MIN_PAGES || file.minPages || 1),
   };

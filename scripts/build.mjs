@@ -79,6 +79,17 @@ export function checkShrink({ prevPages, pages, allow }) {
   }
 }
 
+// Dropping a whole share (withdrawn in Outline, or removed from config) needs
+// the same deliberate override as a large drop in pages.
+export function checkShares({ prevShares, currentIds, allow }) {
+  if (!Array.isArray(prevShares)) return;
+  const lost = prevShares.map((x) => x?.id).filter((id) => typeof id === "string" && !currentIds.includes(id));
+  if (!lost.length) return;
+  const msg = `Share(s) no longer published: ${lost.join(", ")}.`;
+  if (!allow) throw new Error(`${msg} Not deploying. Re-run with ALLOW_SHRINK=1 (workflow input allow_shrink) if this is intended.`);
+  console.warn(`  ! ${msg} Allowed by ALLOW_SHRINK.`);
+}
+
 const redirectPage = (target) => {
   const abs = config.siteUrl + target.replace(basePath, "");
   return `<!doctype html>
@@ -120,20 +131,35 @@ function computePaths(tree, prevPaths) {
 }
 
 export function buildTree(content) {
+  // Each share is a top-level section; its documents nest under it.
+  const sections = (content.sections ?? []).map((sec) => ({
+    id: `sec-${sec.id}`,
+    isSection: true,
+    shareId: sec.id,
+    title: sec.name,
+    text: sec.description ?? "",
+    urlId: null,
+    collectionUrlId: sec.urlId ?? null,
+    slugOverride: sec.slug ?? null,
+    updatedAt: null,
+    children: [],
+  }));
+  const sectionByShare = new Map(sections.map((x) => [x.shareId, x]));
   const byId = new Map(content.documents.map((d) => [d.id, { ...d, children: [] }]));
-  const roots = [];
   for (const id of content.order) {
     const doc = byId.get(id);
     if (!doc) continue;
-    const parent = doc.parentId && byId.get(doc.parentId);
-    (parent ? parent.children : roots).push(doc);
+    const parent = (doc.parentId && byId.get(doc.parentId)) || sectionByShare.get(doc.shareId);
+    if (parent) parent.children.push(doc);
   }
+  const roots = sections;
   // Assign unique paths from titles, nested under parents.
   const assign = (docs, prefix, parent) => {
     const used = new Set(RESERVED);
     for (const doc of docs) {
-      let slug = slugify(doc.title);
-      for (let n = 2; used.has(slug); n++) slug = `${slugify(doc.title)}-${n}`;
+      const base = doc.slugOverride || slugify(doc.title);
+      let slug = base;
+      for (let n = 2; used.has(slug); n++) slug = `${base}-${n}`;
       used.add(slug);
       doc.path = `${prefix}${slug}/`;
       doc.parent = parent;
@@ -144,7 +170,15 @@ export function buildTree(content) {
   const flat = [];
   const walk = (docs) => docs.forEach((d) => (flat.push(d), walk(d.children)));
   walk(roots);
-  return { roots, flat, byUrlId: new Map(flat.filter((d) => d.urlId).map((d) => [d.urlId, d])) };
+  const docs = flat.filter((d) => !d.isSection);
+  return {
+    roots,
+    flat,
+    docs,
+    byUrlId: new Map(docs.filter((d) => d.urlId).map((d) => [d.urlId, d])),
+    byCollectionUrlId: new Map(sections.filter((x) => x.collectionUrlId).map((x) => [x.collectionUrlId, x])),
+    bySectionShare: sectionByShare,
+  };
 }
 
 function navHtml(roots, current) {
@@ -206,27 +240,37 @@ async function main() {
   }
 
   const tree = buildTree(content);
-  if (tree.flat.length < config.minPages) {
-    throw new Error(`Only ${tree.flat.length} pages; minimum is ${config.minPages}. Not building.`);
+  const pageCount = tree.docs.length; // documents only; section pages are not counted
+  if (pageCount < config.minPages) {
+    throw new Error(`Only ${pageCount} pages; minimum is ${config.minPages}. Not building.`);
   }
   if (prev && !prev.withdrawn) {
-    checkShrink({ prevPages: Number(prev.pages), pages: tree.flat.length, allow: process.env.ALLOW_SHRINK === "1" });
+    const allow = process.env.ALLOW_SHRINK === "1";
+    checkShrink({ prevPages: Number(prev.pages), pages: pageCount, allow });
+    checkShares({ prevShares: prev.shares, currentIds: content.sections.map((x) => x.id), allow });
   }
   const prevPathsRes = await fetchPrevious("paths.json");
   const pathDocs = computePaths(tree, prevPathsRes.state === "ok" ? prevPathsRes.json : null);
 
+  const ownShares = new Set(config.shares.map((x) => x.id));
   const resolveInternal = (href) => {
     // /s/<shareId>/doc/<slug>-<urlId>#anchor  or  /doc/<slug>-<urlId>
-    // Links into another share are not ours: send them to Outline itself.
+    // Links into a share that is not ours go to Outline itself.
     const share = /^\/s\/([^/?#]+)/.exec(href);
-    if (share && share[1] !== config.shareId) return config.outlineBaseUrl.replace(/\/$/, "") + href;
+    if (share && !ownShares.has(share[1])) return config.outlineBaseUrl.replace(/\/$/, "") + href;
     const m = /^(?:\/s\/[^/]+)?\/doc\/(?:[^#?]*-)?([A-Za-z0-9]{10})(?:[?][^#]*)?(#.*)?$/.exec(href);
     if (m) {
       const target = tree.byUrlId.get(m[1]);
       return target ? u(target.path) + (m[2] ?? "") : null;
     }
+    const col = /^(?:\/s\/[^/]+)?\/collection\/(?:[^#?/]*-)?([A-Za-z0-9]{10})(?:[/?#]|$)/.exec(href);
+    if (col) {
+      const sec = tree.byCollectionUrlId.get(col[1]);
+      return u(sec ? sec.path : "/");
+    }
     if (/^(?:\/s\/[^/]+)?\/collection\//.test(href)) return u("/");
-    if (/^\/s\/[^/]+\/?$/.test(href)) return u("/");
+    const own = /^\/s\/([^/?#]+)\/?$/.exec(href);
+    if (own) return u(tree.bySectionShare.get(own[1])?.path ?? "/");
     return null;
   };
   const renderer = createRenderer({ resolveInternal, mediaUrl: (name) => u(`/media/${encodeURIComponent(name)}`) });
@@ -239,7 +283,9 @@ async function main() {
     const { html, headings } = renderer.render(doc.text);
     const prev = tree.flat[i - 1];
     const next = tree.flat[i + 1];
-    const childList = doc.children.length
+    const childList = !doc.children.length && doc.isSection
+      ? '<p class="section-empty">Pages for this section are being written.</p>'
+      : doc.children.length
       ? `<section class="child-pages" aria-labelledby="child-pages-heading"><h2 id="child-pages-heading">In this section</h2><ul>${doc.children
           .map((c) => `<li><a href="${e(u(c.path))}">${e(c.title)}</a></li>`)
           .join("")}</ul></section>`
@@ -267,15 +313,15 @@ async function main() {
     await mkdir(path.dirname(out), { recursive: true });
     await writeFile(
       out,
-      layout({ ...pageCommon, title: doc.title, description: text.slice(0, 155), nav: navHtml(tree.roots, doc), body, canonicalPath: doc.path })
+      layout({ ...pageCommon, title: doc.title, description: text.slice(0, 155) || `${doc.title}: ${config.siteTitle}`, nav: navHtml(tree.roots, doc), body, canonicalPath: doc.path })
     );
     const section = [];
     for (let p = doc.parent; p; p = p.parent) section.unshift(p.title);
-    searchIndex.push({ t: doc.title, u: u(doc.path), s: section.join(" › "), h: headings.map((h) => h.text).join(" · "), x: text.slice(0, 20000) });
+    if (!doc.isSection || text) searchIndex.push({ t: doc.title, u: u(doc.path), s: section.join(" › "), h: headings.map((h) => h.text).join(" · "), x: text.slice(0, 20000) });
   }
 
   // Home page
-  const intro = content.collection?.description ? renderer.render(content.collection.description).html : "";
+  const intro = config.intro ? `<p class="lead">${e(config.intro)}</p>` : "";
   const sections = tree.roots
     .map(
       (d) =>
@@ -297,7 +343,7 @@ async function main() {
       isHome: true,
       description: `${config.siteTitle}: how ${config.organisation} works.`,
       nav: navHtml(tree.roots, null),
-      body: `<article class="prose home-intro"><h1>${e(content.collection?.name || config.siteTitle)}</h1>${intro}</article><ul class="cards">${sections}</ul>`,
+      body: `<article class="prose home-intro"><h1>${e(config.siteTitle)}</h1>${intro}</article><ul class="cards">${sections}</ul>`,
       canonicalPath: "/",
     })
   );
@@ -335,7 +381,7 @@ async function main() {
   // Stable URLs: /d/<urlId>/ always points at the document's current path,
   // and old paths (from the previous paths.json) redirect to the new one.
   let redirects = 0;
-  for (const d of tree.flat) {
+  for (const d of tree.docs) {
     if (d.urlId && SAFE_KEY.test(d.urlId) && (await writeRedirect(`/d/${d.urlId}/`, u(d.path)))) redirects++;
   }
   for (const d of tree.flat) {
@@ -364,15 +410,15 @@ async function main() {
     decision.deploy = false;
     decision.reason = "previous site unreadable";
   }
-  await writeBuildInfo({ content, hash, commit, pages: tree.flat.length, withdrawn: false });
+  await writeBuildInfo({ content, hash, commit, pages: pageCount, withdrawn: false, shares: shareCounts(tree) });
   await finish();
   setOutput("deploy", decision.deploy ? "true" : "false");
   setOutput("withdrawn", "false");
   setOutput("alert", "false");
-  setOutput("pages", tree.flat.length);
+  setOutput("pages", pageCount);
   setOutput("content_hash", hash);
-  summary(`### Build\n${tree.flat.length} pages, ${redirects} redirects. Deploy: **${decision.deploy}** (${decision.reason}).`);
-  console.log(`Built ${tree.flat.length} pages into dist/ (${redirects} redirects). Deploy: ${decision.deploy} (${decision.reason}).`);
+  summary(`### Build\n${pageCount} pages in ${tree.roots.length} sections, ${redirects} redirects. Deploy: **${decision.deploy}** (${decision.reason}).`);
+  console.log(`Built ${pageCount} pages in ${tree.roots.length} sections into dist/ (${redirects} redirects). Deploy: ${decision.deploy} (${decision.reason}).`);
 }
 
 async function finish() {
@@ -407,10 +453,15 @@ async function writeRobots(paths) {
   await writeFile(path.join(DIST, ".nojekyll"), "");
 }
 
-async function writeBuildInfo({ content, hash, commit, pages, withdrawn }) {
+function shareCounts(tree) {
+  const count = (n) => n.children.reduce((sum, c) => sum + 1 + count(c), 0);
+  return tree.roots.map((sec) => ({ id: sec.shareId, slug: sec.path.replace(/\//g, ""), name: sec.title, pages: count(sec) }));
+}
+
+async function writeBuildInfo({ content, hash, commit, pages, withdrawn, shares = [] }) {
   await writeFile(
     path.join(DIST, "build-info.json"),
-    JSON.stringify({ fetchedAt: content.fetchedAt, builtAt: new Date().toISOString(), pages, commit, contentHash: hash, withdrawn })
+    JSON.stringify({ fetchedAt: content.fetchedAt, builtAt: new Date().toISOString(), pages, commit, contentHash: hash, withdrawn, shares })
   );
 }
 
