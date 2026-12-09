@@ -136,7 +136,8 @@ export function createRenderer({ resolveInternal, mediaUrl }) {
       used.add(id);
       tokens[i].attrSet("id", id);
       const level = Number(tokens[i].tag.slice(1));
-      if (level === 2 || level === 3) state.env.headings.push({ id, text, level });
+      // Empty headings (a stray "##" in Outline) stay out of "On this page".
+      if ((level === 2 || level === 3) && text.trim()) state.env.headings.push({ id, text, level });
     }
   });
 
