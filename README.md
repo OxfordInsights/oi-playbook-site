@@ -73,5 +73,6 @@ Actions are pinned to full commit SHAs (version in the comment). Dependabot prop
 6. In Outline, share the collection publicly and copy the share ID from the link (`/s/<share id>`). Set `shareId` in `site.config.json`.
 7. Apply the settings in the SECURITY.md checklist (ruleset on `main`, required checks, secret scanning, CodeQL, vulnerability reporting).
 8. Run the Deploy workflow manually. Check the site, then set `allowIndexing` to `true` when ready for search engines.
+9. Settings, Secrets and variables, Actions, Variables: add `PLAYBOOK_LIVE` = `true`. Until then, pushes and the hourly schedule do not build (manual runs still do), and the staleness check is off.
 
 Until the custom domain is live, set `SITE_URL` (or `siteUrl`) to the `github.io` address so that canonical links and the previous-build check point to the right place.

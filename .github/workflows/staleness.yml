@@ -13,6 +13,7 @@ permissions: {}
 
 jobs:
   check:
+    if: vars.PLAYBOOK_LIVE == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

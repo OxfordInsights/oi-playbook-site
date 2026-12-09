@@ -175,7 +175,9 @@ export function isPrivateIp(ip) {
     const h = ip.toLowerCase();
     const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(h);
     if (mapped) return isPrivateIp(mapped[1]);
-    return h === "::1" || h === "::" || /^f[cd]/.test(h) || /^fe[89ab]/.test(h) || h.startsWith("::ffff:") || h.startsWith("64:ff9b:") || h.startsWith("ff");
+    return h === "::1" || h === "::" || /^f[cd]/.test(h) || /^fe[89ab]/.test(h) || h.startsWith("::ffff:") || h.startsWith("64:ff9b:") || h.startsWith("ff") ||
+      // 6to4 and Teredo embed an IPv4 address; refuse them outright.
+      h.startsWith("2002:") || /^2001:0*:/.test(h);
   }
   return true;
 }

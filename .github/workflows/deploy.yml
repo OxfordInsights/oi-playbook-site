@@ -24,6 +24,9 @@ concurrency:
 
 jobs:
   build:
+    # Push and scheduled runs start only once the repo variable PLAYBOOK_LIVE is 'true'
+    # (set at go-live), so nothing fails before the share ID is set. Manual runs always work.
+    if: github.event_name == 'workflow_dispatch' || vars.PLAYBOOK_LIVE == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
