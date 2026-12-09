@@ -31,6 +31,7 @@ jobs:
     outputs:
       deploy: ${{ steps.build.outputs.deploy }}
       withdrawn: ${{ steps.build.outputs.withdrawn }}
+      alert: ${{ steps.build.outputs.alert }}
     steps:
       # (annotated tags: follow object.url to get the commit). Dependabot then keeps them current.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -41,8 +42,12 @@ jobs:
           node-version: 24
           package-manager-cache: false # no shared caches
       - run: npm ci --ignore-scripts
+      # Checks run on push and manual runs only (CI covers PRs). On the hourly
+      # schedule they could block a takedown.
       - run: npm audit signatures
+        if: github.event_name != 'schedule'
       - run: npm test
+        if: github.event_name != 'schedule'
       - name: Fetch from Outline
         id: fetch
         run: node scripts/fetch.mjs
@@ -78,7 +83,7 @@ jobs:
   # Runs after the holding site is live. Failing here sends the failure email.
   alert-withdrawn:
     needs: [build, deploy]
-    if: always() && needs.build.outputs.withdrawn == 'true'
+    if: always() && needs.build.outputs.alert == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}

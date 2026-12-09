@@ -63,23 +63,24 @@ export function createRenderer({ resolveInternal, mediaUrl }) {
   // attributes, code or URLs.
   md.inline.ruler.before("emphasis", "mark", (state, silent) => {
     const { src, pos: start } = state;
-    if (src.charCodeAt(start) !== 0x3d || src.charCodeAt(start + 1) !== 0x3d || src.charCodeAt(start + 2) === 0x3d) return false;
-    if (/^\s|^$/.test(src.charAt(start + 2))) return false;
+    if (src.charCodeAt(start) !== 0x3d || src.charCodeAt(start + 1) !== 0x3d) return false;
+    if (start > 0 && src.charCodeAt(start - 1) === 0x3d) return false; // part of a longer run of =
+    if (src.charCodeAt(start + 2) === 0x3d || /^\s|^$/.test(src.charAt(start + 2))) return false;
     let end = src.indexOf("==", start + 2);
-    while (end !== -1 && (/\s/.test(src.charAt(end - 1)) || src.charCodeAt(end + 2) === 0x3d || end - start - 2 > 500)) {
-      if (end - start - 2 > 500) return false;
+    while (end !== -1 && end - start - 2 <= 500 && (/\s/.test(src.charAt(end - 1)) || src.charCodeAt(end + 2) === 0x3d || src.charCodeAt(end - 1) === 0x3d)) {
       end = src.indexOf("==", end + 1);
     }
-    if (end === -1 || end === start + 2) return false;
-    if (silent) return true;
-    const oldMax = state.posMax;
-    state.pos = start + 2;
-    state.posMax = end;
-    state.push("mark_open", "mark", 1);
-    state.md.inline.tokenize(state);
-    state.push("mark_close", "mark", -1);
-    state.pos = end + 2;
-    state.posMax = oldMax;
+    if (end === -1 || end === start + 2 || end - start - 2 > 500) return false;
+    if (!silent) {
+      const oldMax = state.posMax;
+      state.pos = start + 2;
+      state.posMax = end;
+      state.push("mark_open", "mark", 1);
+      state.md.inline.tokenize(state);
+      state.push("mark_close", "mark", -1);
+      state.posMax = oldMax;
+    }
+    state.pos = end + 2; // silent mode must advance too
     return true;
   });
 

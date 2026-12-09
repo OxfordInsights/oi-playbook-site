@@ -6,7 +6,7 @@
 // leak private pages.
 //
 // Failure rules:
-//   - Share revoked (shares.info answers 401, 403 or 404): write a "withdrawn"
+//   - Share revoked (shares.info answers 404 not_found or 403 authorization_error): write a "withdrawn"
 //     state and exit 0. The build then makes a holding site, and the workflow
 //     deploys it and fails the run afterwards so that someone is told.
 //   - Any other error (5xx, network, bad data): exit non-zero. Nothing is
@@ -14,6 +14,8 @@
 
 import { createHash } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import path from "node:path";
 import { loadConfig, ROOT, setOutput, summary } from "./lib/config.mjs";
 
@@ -33,10 +35,21 @@ const config = loadConfig();
 const base = config.outlineBaseUrl.replace(/\/$/, "");
 
 class ApiError extends Error {
-  constructor(message, status) {
+  constructor(message, status, errorId = null) {
     super(message);
     this.status = status;
+    this.errorId = errorId;
   }
+}
+
+// What Outline's loadPublicShare answers when a share is gone: NotFoundError
+// (HTTP 404, error "not_found") for a revoked, unpublished, expired or archived
+// share or a suspended team, and AuthorizationError (HTTP 403,
+// "authorization_error") when sharing has been switched off. Any other 401,
+// 403 or 404 (a proxy page, a wrong URL, an auth glitch) is treated as a
+// transient failure: no deploy, last good site stays.
+export function isWithdrawn(err) {
+  return err instanceof ApiError && ((err.status === 404 && err.errorId === "not_found") || (err.status === 403 && err.errorId === "authorization_error"));
 }
 
 async function api(method, body, attempt = 1) {
@@ -60,7 +73,14 @@ async function api(method, body, attempt = 1) {
     return api(method, body, attempt + 1);
   }
   if (!res.ok) {
-    throw new ApiError(`${method} failed: HTTP ${res.status} ${await res.text().catch(() => "")}`.slice(0, 500), res.status);
+    const text = await res.text().catch(() => "");
+    let errorId = null;
+    try {
+      errorId = JSON.parse(text).error ?? null;
+    } catch {
+      // not JSON
+    }
+    throw new ApiError(`${method} failed: HTTP ${res.status} ${text}`.slice(0, 500), res.status, errorId);
   }
   const json = await res.json();
   if (!json.data) throw new ApiError(`${method}: response had no data`, 200);
@@ -129,28 +149,73 @@ const shortUrl = (u) => {
   }
 };
 
-function isPrivateHost(host) {
+function isPrivateName(host) {
   const h = host.replace(/^\[|\]$/g, "").toLowerCase();
-  if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal")) return true;
-  if (/^\d+\.\d+\.\d+\.\d+$/.test(h)) {
-    const [a, b] = h.split(".").map(Number);
-    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || a >= 224;
-  }
-  if (h.includes(":")) return h === "::1" || h === "::" || /^(fc|fd|fe[89ab])/.test(h) || h.startsWith("::ffff:");
-  return false;
+  return h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal");
 }
 
-function checkUrl(url) {
+// Loopback, private, link-local (incl. 169.254.169.254), CGNAT, cloud metadata
+// (168.63.129.16), multicast and reserved addresses.
+export function isPrivateIp(ip) {
+  const v = isIP(ip);
+  if (v === 4) {
+    const [a, b, c] = ip.split(".").map(Number);
+    return (
+      a === 0 || a === 10 || a === 127 || a >= 224 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 192 && b === 0 && c === 0) ||
+      (a === 198 && (b === 18 || b === 19)) ||
+      ip === "168.63.129.16"
+    );
+  }
+  if (v === 6) {
+    const h = ip.toLowerCase();
+    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(h);
+    if (mapped) return isPrivateIp(mapped[1]);
+    return h === "::1" || h === "::" || /^f[cd]/.test(h) || /^fe[89ab]/.test(h) || h.startsWith("::ffff:") || h.startsWith("64:ff9b:") || h.startsWith("ff");
+  }
+  return true;
+}
+
+// Resolves the host and refuses it if any address is private. A DNS rebinding
+// attack between this check and the fetch is not prevented; the downloads only
+// ever save files that pass the magic-byte check, and the runner holds no secrets.
+let resolveAll = (host) => lookup(host, { all: true });
+// For tests: replace the DNS resolver, e.g. (host) => [{ address: "93.184.216.34" }].
+export function setResolver(fn) {
+  resolveAll = fn;
+}
+
+async function assertPublicHost(host) {
+  const h = host.replace(/^\[|\]$/g, "");
+  if (isPrivateName(h)) throw new Dropped("private host");
+  if (isIP(h)) {
+    if (isPrivateIp(h)) throw new Dropped("private address");
+    return;
+  }
+  let addrs;
+  try {
+    addrs = await resolveAll(h);
+  } catch {
+    throw new Dropped("dns lookup failed");
+  }
+  if (!addrs.length || addrs.some((a) => isPrivateIp(a.address))) throw new Dropped("host resolves to a private address");
+}
+
+async function checkUrl(url) {
   if (url.protocol !== "https:" && !(ALLOW_HTTP && url.protocol === "http:")) throw new Dropped("not https");
   if (url.username || url.password) throw new Dropped("url has credentials");
-  if (!ALLOW_HTTP && isPrivateHost(url.hostname)) throw new Dropped("private host");
+  if (!ALLOW_HTTP) await assertPublicHost(url.hostname);
 }
 
 // Follows redirects by hand: at most MAX_REDIRECTS, each target must pass checkUrl.
 async function getWithRedirects(startUrl) {
   let url = startUrl;
   for (let hops = 0; ; hops++) {
-    checkUrl(url);
+    await checkUrl(url);
     const res = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(60_000), headers: { accept: "*/*" } });
     const location = res.headers.get("location");
     if (res.status >= 300 && res.status < 400 && location) {
@@ -262,7 +327,8 @@ export function isAttachmentUrl(raw) {
 // are left alone.
 export function splitCode(markdown) {
   const parts = [];
-  const fence = /^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n {0,3}\1[`~]*[ \t]*(?=\n|$)|$)/gm;
+  // Closed fence, or an unclosed one that runs to the end of the text.
+  const fence = /^ {0,3}(`{3,}|~{3,})[^\n]*(?:\n(?:[\s\S]*?\n)??[ ]{0,3}\1[`~]*[ \t]*(?=\n|(?![\s\S]))|[\s\S]*(?![\s\S]))/gm;
   const inline = /(?<!`)(`+)(?!`)(?:[^`\n]|`(?!\1(?!`))|\n(?!\s*\n))+?(?<!`)\1(?!`)/g;
   const pushText = (text) => {
     let last = 0;
@@ -331,7 +397,7 @@ async function main() {
   try {
     share = await api("shares.info", { id: config.shareId });
   } catch (err) {
-    if (err instanceof ApiError && [401, 403, 404].includes(err.status)) {
+    if (isWithdrawn(err)) {
       // Share revoked: fail closed. Publish a holding page, not stale content.
       console.error(`::error::Outline share is no longer available (HTTP ${err.status}). Building the holding site.`);
       await writeFile(

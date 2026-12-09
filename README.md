@@ -4,7 +4,7 @@ A static site generator. It republishes a publicly shared Outline collection as 
 
 ## Run it locally
 
-Needs Node 22 or later (CI uses 24).
+CI and `engines` use Node 24. The code also runs on Node 22 for local work (npm prints an engines warning).
 
 ```sh
 npm ci --ignore-scripts
@@ -53,7 +53,7 @@ Other environment variables used by the scripts:
 
 ## What the build does
 
-- **Fetch** (`scripts/fetch.mjs`): reads the share, downloads images and attachments (https only, size capped, file type checked by content), writes `.cache/`. If the share is revoked (HTTP 401, 403 or 404) it writes a "withdrawn" state; any other error stops the run and the live site is left alone.
+- **Fetch** (`scripts/fetch.mjs`): reads the share, downloads images and attachments (https only, size capped, file type checked by content), writes `.cache/`. If Outline says the share is gone (404 `not_found`, or 403 `authorization_error`) it writes a "withdrawn" state; any other error stops the run and the live site is left alone.
 - **Build** (`scripts/build.mjs`): writes `dist/`. Builds in `dist.tmp` and renames on success. Pages live at title-based paths. `/d/<urlId>/` always redirects to a document's current path, and when a title changes the old path redirects to the new one (using `paths.json` from the live site, so nothing is committed). Also publishes `build-info.json` and `paths.json`.
 - **Guards**: the build fails, and nothing deploys, if the page count falls by more than 30% against the live site. Scheduled runs skip the deploy if the content hash is unchanged, but still deploy at least every 12 hours.
 

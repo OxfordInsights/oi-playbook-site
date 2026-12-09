@@ -26,12 +26,13 @@ const SAFE_KEY = /^[A-Za-z0-9_-]{1,64}$/;
 // ------------------------------------------------ previous build, redirects
 
 // The previous site is the only memory between builds (nothing is committed).
-// Returns { state: "ok", json } | { state: "none" } (404: first deploy) | { state: "unknown" }.
+// Returns { state: "ok", json } | { state: "none" } (404: first deploy) | { state: "unknown" } (error: 5xx, timeout)
+// | { state: "skipped" } (not looked up: outside Actions and no PREVIOUS_SITE_URL).
 // Only looked up inside GitHub Actions, or when PREVIOUS_SITE_URL is set, so
 // local builds and tests never touch the network.
 async function fetchPrevious(name) {
   const root = process.env.PREVIOUS_SITE_URL || (process.env.GITHUB_ACTIONS ? config.siteUrl : "");
-  if (!root) return { state: "unknown" };
+  if (!root) return { state: "skipped" };
   try {
     const res = await fetch(`${root.replace(/\/$/, "")}/${name}?t=${Date.now()}`, {
       redirect: "follow",
@@ -57,11 +58,14 @@ export function contentHash(content, commit) {
 
 // Decides whether this build should be deployed.
 export function decideDeploy({ prev, hash, force, withdrawn, now = Date.now() }) {
-  if (withdrawn) return { deploy: true, reason: "content withdrawn" };
+  // The first build after a takedown always deploys. Once the live site is
+  // already the holding page, the normal rules apply.
+  if (withdrawn && !prev?.withdrawn) return { deploy: true, reason: "content withdrawn" };
   if (force) return { deploy: true, reason: "forced (push or manual run)" };
   if (!prev) return { deploy: true, reason: "no previous build-info" };
   if (prev.contentHash !== hash) return { deploy: true, reason: "content changed" };
-  const builtAt = Date.parse(prev.builtAt);
+  // A builtAt in the future (clock skew, tampering) must not suppress deploys.
+  const builtAt = Math.min(Date.parse(prev.builtAt), now);
   if (!(now - builtAt < HEARTBEAT_HOURS * 3600_000)) return { deploy: true, reason: `previous deploy older than ${HEARTBEAT_HOURS}h` };
   return { deploy: false, reason: "content unchanged" };
 }
@@ -179,6 +183,11 @@ async function main() {
   const prevInfo = await fetchPrevious("build-info.json");
   const prev = prevInfo.state === "ok" && prevInfo.json && typeof prevInfo.json === "object" ? prevInfo.json : null;
   const force = process.env.FORCE_DEPLOY === "1";
+  // If the live site cannot be read (not a 404), history is missing: the shrink
+  // guard and redirect aliases would silently be lost. Do not deploy then,
+  // unless a person forced the run.
+  const unknownPrev = prevInfo.state === "unknown";
+  if (unknownPrev) console.warn("  ! previous build-info.json unreadable: not deploying unless forced.");
 
   await rm(DIST, { recursive: true, force: true });
   await mkdir(DIST, { recursive: true });
@@ -186,8 +195,11 @@ async function main() {
   if (content.withdrawn) {
     await buildHolding(content, hash, commit);
     await finish();
-    setOutput("deploy", "true");
+    const d = decideDeploy({ prev, hash, force, withdrawn: true });
+    setOutput("deploy", d.deploy ? "true" : "false");
     setOutput("withdrawn", "true");
+    // Fail the run only on the change to withdrawn, not every hour after.
+    setOutput("alert", prev?.withdrawn ? "false" : "true");
     setOutput("pages", "0");
     console.log("Built holding site (content withdrawn).");
     return;
@@ -330,7 +342,12 @@ async function main() {
     const entry = pathDocs[d.urlId || d.id];
     for (const old of entry?.aliases ?? []) if (await writeRedirect(old, u(d.path))) redirects++;
   }
-  await writeFile(path.join(DIST, "paths.json"), JSON.stringify({ version: 1, docs: pathDocs }));
+  // Never publish a paths.json that lacks the carried-over history.
+  if (prevPathsRes.state === "unknown") {
+    if (force) throw new Error("Could not read the live paths.json, so old-path redirects would be lost. Try again shortly.");
+  } else {
+    await writeFile(path.join(DIST, "paths.json"), JSON.stringify({ version: 1, docs: pathDocs }));
+  }
 
   await copyAssets();
   if (existsSync(path.join(CACHE, "media"))) {
@@ -341,11 +358,17 @@ async function main() {
   }
   await writeFile(path.join(DIST, "assets", "search-index.json"), JSON.stringify(searchIndex));
   await writeRobots(tree.flat.map((d) => d.path));
+  if (prevPathsRes.state === "unknown") console.warn("  ! previous paths.json unreadable: old-path redirects may be lost.");
   const decision = decideDeploy({ prev, hash, force, withdrawn: false });
+  if ((unknownPrev || prevPathsRes.state === "unknown") && !force) {
+    decision.deploy = false;
+    decision.reason = "previous site unreadable";
+  }
   await writeBuildInfo({ content, hash, commit, pages: tree.flat.length, withdrawn: false });
   await finish();
   setOutput("deploy", decision.deploy ? "true" : "false");
   setOutput("withdrawn", "false");
+  setOutput("alert", "false");
   setOutput("pages", tree.flat.length);
   setOutput("content_hash", hash);
   summary(`### Build\n${tree.flat.length} pages, ${redirects} redirects. Deploy: **${decision.deploy}** (${decision.reason}).`);
@@ -353,8 +376,12 @@ async function main() {
 }
 
 async function finish() {
-  await rm(FINAL, { recursive: true, force: true });
+  // Swap with the shortest possible gap, then delete the old copy.
+  const old = `${FINAL}.old`;
+  await rm(old, { recursive: true, force: true });
+  if (existsSync(FINAL)) await rename(FINAL, old);
   await rename(DIST, FINAL);
+  await rm(old, { recursive: true, force: true });
 }
 
 async function copyAssets() {
