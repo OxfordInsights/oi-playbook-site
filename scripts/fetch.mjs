@@ -5,52 +5,65 @@
 // publishes to the internet through the share link, so a mistake here cannot
 // leak private pages.
 //
-// Any failure stops the run with a non-zero exit, so a broken fetch never
-// replaces the live site with a partial one.
+// Failure rules:
+//   - Share revoked (shares.info answers 401, 403 or 404): write a "withdrawn"
+//     state and exit 0. The build then makes a holding site, and the workflow
+//     deploys it and fails the run afterwards so that someone is told.
+//   - Any other error (5xx, network, bad data): exit non-zero. Nothing is
+//     deployed and the last good site stays up.
 
 import { createHash } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { loadConfig, ROOT } from "./lib/config.mjs";
+import { loadConfig, ROOT, setOutput, summary } from "./lib/config.mjs";
 
 const CACHE = path.join(ROOT, ".cache");
 const MEDIA = path.join(CACHE, "media");
 const MAX_MEDIA_BYTES = 15 * 1024 * 1024;
+const MAX_TOTAL_MEDIA_BYTES = 200 * 1024 * 1024;
+const MAX_REDIRECTS = 3;
 const CONCURRENCY = 4;
-const ALLOWED_MEDIA = new Map([
-  ["image/png", "png"],
-  ["image/jpeg", "jpg"],
-  ["image/gif", "gif"],
-  ["image/webp", "webp"],
-  ["image/avif", "avif"],
-  ["application/pdf", "pdf"],
-  ["text/csv", "csv"],
-  ["application/vnd.openxmlformats-officedocument.wordprocessingml.document", "docx"],
-  ["application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx"],
-  ["application/vnd.openxmlformats-officedocument.presentationml.presentation", "pptx"],
-]);
-// SVG is deliberately excluded: it can carry script.
+// Test servers run on plain http://127.0.0.1. Never set this in production.
+const ALLOW_HTTP = process.env.OUTLINE_ALLOW_HTTP === "1";
+
+const STORAGE_HOST = /(^|\.)(amazonaws\.com|storage\.googleapis\.com|r2\.cloudflarestorage\.com|blob\.core\.windows\.net|digitaloceanspaces\.com|backblazeb2\.com|wasabisys\.com)$/i;
+const SIGNING_PARAMS = new Set(["x-amz-signature", "x-goog-signature", "sig", "signature", "expires"]);
 
 const config = loadConfig();
 const base = config.outlineBaseUrl.replace(/\/$/, "");
 
+class ApiError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+}
+
 async function api(method, body, attempt = 1) {
-  const res = await fetch(`${base}/api/${method}`, {
-    method: "POST",
-    headers: { "content-type": "application/json", accept: "application/json" },
-    body: JSON.stringify(body),
-    redirect: "error",
-    signal: AbortSignal.timeout(30_000),
-  });
+  let res;
+  try {
+    res = await fetch(`${base}/api/${method}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify(body),
+      redirect: "error",
+      signal: AbortSignal.timeout(30_000),
+    });
+  } catch (err) {
+    // Network error or timeout: retry like a 5xx.
+    if (attempt >= 5) throw new Error(`${method} failed: ${err.cause?.code ?? err.message}`);
+    await new Promise((r) => setTimeout(r, 2000 * attempt));
+    return api(method, body, attempt + 1);
+  }
   if ((res.status === 429 || res.status >= 500) && attempt < 5) {
     await new Promise((r) => setTimeout(r, 2000 * attempt));
     return api(method, body, attempt + 1);
   }
   if (!res.ok) {
-    throw new Error(`${method} failed: HTTP ${res.status} ${await res.text().catch(() => "")}`.slice(0, 500));
+    throw new ApiError(`${method} failed: HTTP ${res.status} ${await res.text().catch(() => "")}`.slice(0, 500), res.status);
   }
   const json = await res.json();
-  if (!json.data) throw new Error(`${method}: response had no data`);
+  if (!json.data) throw new ApiError(`${method}: response had no data`, 200);
   return json.data;
 }
 
@@ -81,44 +94,147 @@ async function mapLimit(items, limit, fn) {
   return results;
 }
 
-// Downloads attachments and images so the site never hot-links Outline's
-// short-lived signed URLs. Anything that is not an allowed type is dropped.
+// ---------------------------------------------------------------- media
+
+// Identifies a file by its first bytes. The Content-Type header is ignored:
+// the server (or an attacker behind a redirect) can say anything. SVG is
+// deliberately not recognised, because it can carry script.
+export function sniffMedia(buf) {
+  const starts = (...bytes) => bytes.every((b, i) => buf[i] === b);
+  const ascii = (from, text) => buf.length >= from + text.length && buf.toString("latin1", from, from + text.length) === text;
+  if (starts(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return "png";
+  if (starts(0xff, 0xd8, 0xff)) return "jpg";
+  if (ascii(0, "GIF87a") || ascii(0, "GIF89a")) return "gif";
+  if (ascii(0, "RIFF") && ascii(8, "WEBP")) return "webp";
+  if (ascii(4, "ftypavif") || ascii(4, "ftypavis")) return "avif";
+  if (ascii(0, "%PDF-")) return "pdf";
+  if (starts(0x50, 0x4b, 0x03, 0x04)) {
+    // Office files are zips. File names appear in the zip headers.
+    const names = buf.toString("latin1");
+    if (names.includes("word/document.xml")) return "docx";
+    if (names.includes("xl/workbook.xml")) return "xlsx";
+    if (names.includes("ppt/presentation.xml")) return "pptx";
+  }
+  return null;
+}
+
+class Dropped extends Error {}
+
+const shortUrl = (u) => {
+  try {
+    const x = new URL(u, base);
+    return `${x.origin}${x.pathname}`; // never log the query: it may hold a signature
+  } catch {
+    return "(unparseable url)";
+  }
+};
+
+function isPrivateHost(host) {
+  const h = host.replace(/^\[|\]$/g, "").toLowerCase();
+  if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal")) return true;
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(h)) {
+    const [a, b] = h.split(".").map(Number);
+    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || a >= 224;
+  }
+  if (h.includes(":")) return h === "::1" || h === "::" || /^(fc|fd|fe[89ab])/.test(h) || h.startsWith("::ffff:");
+  return false;
+}
+
+function checkUrl(url) {
+  if (url.protocol !== "https:" && !(ALLOW_HTTP && url.protocol === "http:")) throw new Dropped("not https");
+  if (url.username || url.password) throw new Dropped("url has credentials");
+  if (!ALLOW_HTTP && isPrivateHost(url.hostname)) throw new Dropped("private host");
+}
+
+// Follows redirects by hand: at most MAX_REDIRECTS, each target must pass checkUrl.
+async function getWithRedirects(startUrl) {
+  let url = startUrl;
+  for (let hops = 0; ; hops++) {
+    checkUrl(url);
+    const res = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(60_000), headers: { accept: "*/*" } });
+    const location = res.headers.get("location");
+    if (res.status >= 300 && res.status < 400 && location) {
+      await res.body?.cancel().catch(() => {});
+      if (hops >= MAX_REDIRECTS) throw new Dropped(`more than ${MAX_REDIRECTS} redirects`);
+      try {
+        url = new URL(location, url);
+      } catch {
+        throw new Dropped("bad redirect target");
+      }
+      continue;
+    }
+    return res;
+  }
+}
+
+const budget = { used: 0 };
+
+// Reads the body as a stream and stops as soon as a cap is passed.
+async function readCapped(res) {
+  const declared = Number(res.headers.get("content-length"));
+  if (declared > MAX_MEDIA_BYTES) throw new Dropped(`too large (${declared} bytes declared)`);
+  if (!res.body) throw new Dropped("empty response");
+  const chunks = [];
+  let got = 0;
+  const reader = res.body.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (got + value.length > MAX_MEDIA_BYTES) throw new Dropped(`too large (over ${MAX_MEDIA_BYTES} bytes)`);
+      if (budget.used + value.length > MAX_TOTAL_MEDIA_BYTES) throw new Dropped("total media cap reached");
+      got += value.length;
+      budget.used += value.length;
+      chunks.push(value);
+    }
+  } catch (err) {
+    budget.used -= got;
+    await reader.cancel().catch(() => {});
+    throw err;
+  }
+  return { buf: Buffer.concat(chunks), got };
+}
+
+const dropped = []; // { where, url, reason }
 const mediaCache = new Map();
-async function downloadMedia(rawUrl) {
+const savedNames = new Set();
+
+// Downloads attachments and images so the site never hot-links Outline's
+// short-lived signed URLs. Resolves to a local file name, or null if dropped.
+async function downloadMedia(rawUrl, where) {
   let url;
   try {
     url = new URL(rawUrl, base);
   } catch {
-    return null;
-  }
-  if (url.protocol !== "https:" && !(url.protocol === "http:" && process.env.OUTLINE_ALLOW_HTTP === "1")) {
+    dropped.push({ where, url: "(unparseable url)", reason: "bad url" });
     return null;
   }
   const key = url.href;
   if (mediaCache.has(key)) return mediaCache.get(key);
   const promise = (async () => {
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(60_000) });
+      const res = await getWithRedirects(url);
       if (!res.ok) {
-        console.warn(`  ! media ${res.status}: ${url.pathname}`);
-        return null;
+        await res.body?.cancel().catch(() => {});
+        throw new Dropped(`${res.status}`);
       }
-      const type = (res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
-      const ext = ALLOWED_MEDIA.get(type);
+      const { buf, got } = await readCapped(res);
+      const ext = sniffMedia(buf);
       if (!ext) {
-        console.warn(`  ! media type not allowed (${type || "none"}): ${url.pathname}`);
-        return null;
-      }
-      const buf = Buffer.from(await res.arrayBuffer());
-      if (buf.length > MAX_MEDIA_BYTES) {
-        console.warn(`  ! media too large (${buf.length} bytes): ${url.pathname}`);
-        return null;
+        budget.used -= got;
+        throw new Dropped(`type not allowed (${(res.headers.get("content-type") ?? "none").split(";")[0].trim()})`);
       }
       const name = `${createHash("sha256").update(buf).digest("hex").slice(0, 20)}.${ext}`;
-      await writeFile(path.join(MEDIA, name), buf);
+      if (savedNames.has(name)) budget.used -= got;
+      else {
+        savedNames.add(name);
+        await writeFile(path.join(MEDIA, name), buf);
+      }
       return name;
     } catch (err) {
-      console.warn(`  ! media failed: ${url.pathname} (${err.message})`);
+      const reason = err instanceof Dropped ? err.message : `failed: ${err.message}`;
+      dropped.push({ where, url: shortUrl(url), reason });
+      console.warn(`  ! media ${reason}: ${shortUrl(url)}`);
       return null;
     }
   })();
@@ -126,39 +242,109 @@ async function downloadMedia(rawUrl) {
   return promise;
 }
 
-const isAttachmentUrl = (u) => /\/api\/(files\.get|attachments\.redirect)\b/.test(u);
+// True for Outline's own attachment endpoints, and for signed links to the
+// Outline host or to object storage (these expire, so must be downloaded).
+export function isAttachmentUrl(raw) {
+  let u;
+  try {
+    u = new URL(raw, base);
+  } catch {
+    return false;
+  }
+  if (/^\/api\/(files\.get|attachments\.redirect)$/.test(u.pathname)) return true;
+  const hostOk = u.host === new URL(base).host || STORAGE_HOST.test(u.hostname);
+  if (!hostOk) return false;
+  for (const name of u.searchParams.keys()) if (SIGNING_PARAMS.has(name.toLowerCase())) return true;
+  return false;
+}
+
+// Splits markdown into code and non-code parts, so links inside code samples
+// are left alone.
+export function splitCode(markdown) {
+  const parts = [];
+  const fence = /^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n {0,3}\1[`~]*[ \t]*(?=\n|$)|$)/gm;
+  const inline = /(?<!`)(`+)(?!`)(?:[^`\n]|`(?!\1(?!`))|\n(?!\s*\n))+?(?<!`)\1(?!`)/g;
+  const pushText = (text) => {
+    let last = 0;
+    for (const m of text.matchAll(inline)) {
+      if (m.index > last) parts.push({ code: false, text: text.slice(last, m.index) });
+      parts.push({ code: true, text: m[0] });
+      last = m.index + m[0].length;
+    }
+    if (last < text.length) parts.push({ code: false, text: text.slice(last) });
+  };
+  let last = 0;
+  for (const m of markdown.matchAll(fence)) {
+    if (m.index > last) pushText(markdown.slice(last, m.index));
+    parts.push({ code: true, text: m[0] });
+    last = m.index + m[0].length;
+  }
+  if (last < markdown.length) pushText(markdown.slice(last));
+  return parts;
+}
+
+const LINK_RE = /(!?)\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)/g;
 
 // Replaces image and attachment URLs in markdown with local media names.
-async function localiseMedia(markdown) {
+export async function localiseMedia(markdown, where = "") {
+  const parts = splitCode(markdown);
   const found = new Set();
-  // ![alt](url "title") and [text](url) where url is an Outline attachment
-  const re = /(!?)\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)/g;
-  for (const m of markdown.matchAll(re)) {
-    const [, bang, url] = m;
-    if (bang || isAttachmentUrl(url)) found.add(url);
+  for (const part of parts) {
+    if (part.code) continue;
+    for (const m of part.text.matchAll(LINK_RE)) {
+      const [, bang, url] = m;
+      if (bang || isAttachmentUrl(url)) found.add(url);
+    }
   }
   const replacements = new Map();
   await mapLimit([...found], CONCURRENCY, async (url) => {
-    replacements.set(url, await downloadMedia(url));
+    replacements.set(url, await downloadMedia(url, where));
   });
-  return markdown.replace(re, (whole, bang, url) => {
-    if (!replacements.has(url)) return whole;
-    const local = replacements.get(url);
-    // Drop failed images; keep a failed attachment's link text as plain text.
-    if (!local) return bang ? "" : whole.replace(/^\[([^\]]*)\][\s\S]*$/, "$1");
-    return whole.replace(url, `media:${local}`);
-  });
+  return parts
+    .map((part) =>
+      part.code
+        ? part.text
+        : part.text.replace(LINK_RE, (whole, bang, url) => {
+            if (!replacements.has(url)) return whole;
+            const local = replacements.get(url);
+            // Drop failed images; keep a failed attachment's link text as plain text.
+            if (!local) return bang ? "" : whole.replace(/^\[([^\]]*)\][\s\S]*$/, "$1");
+            return whole.replace(url, `media:${local}`);
+          })
+    )
+    .join("");
 }
+
+// ---------------------------------------------------------------- main
 
 async function main() {
   if (!config.shareId || config.shareId.startsWith("REPLACE")) {
     throw new Error("No shareId set. Set OUTLINE_SHARE_ID or shareId in site.config.json.");
   }
+  if (!/^[A-Za-z0-9_-]{1,80}$/.test(config.shareId)) throw new Error("shareId has unexpected characters.");
+  if (!/^https:\/\//.test(base) && !ALLOW_HTTP) throw new Error("outlineBaseUrl must be https.");
   console.log(`Fetching share ${config.shareId} from ${base}`);
   await rm(CACHE, { recursive: true, force: true });
   await mkdir(MEDIA, { recursive: true });
 
-  const share = await api("shares.info", { id: config.shareId });
+  let share;
+  try {
+    share = await api("shares.info", { id: config.shareId });
+  } catch (err) {
+    if (err instanceof ApiError && [401, 403, 404].includes(err.status)) {
+      // Share revoked: fail closed. Publish a holding page, not stale content.
+      console.error(`::error::Outline share is no longer available (HTTP ${err.status}). Building the holding site.`);
+      await writeFile(
+        path.join(CACHE, "content.json"),
+        JSON.stringify({ withdrawn: true, fetchedAt: new Date().toISOString(), shareId: config.shareId, reason: `HTTP ${err.status}` }, null, 2)
+      );
+      setOutput("withdrawn", "true");
+      summary(`### Content withdrawn\nOutline returned HTTP ${err.status} for the share. A holding site will be deployed and this run will fail.`);
+      return;
+    }
+    throw err;
+  }
+  setOutput("withdrawn", "false");
   if (!share.sharedTree) throw new Error("Share has no document tree. Is it a collection share with child documents?");
 
   // A collection share's tree root is the collection itself; a document share's
@@ -170,19 +356,20 @@ async function main() {
 
   const documents = await mapLimit(nodes, CONCURRENCY, async (node) => {
     const doc = await api("documents.info", { id: node.id, shareId: config.shareId });
-    const text = await localiseMedia(doc.text ?? "");
+    const title = doc.title || node.title || "Untitled";
+    const text = await localiseMedia(doc.text ?? "", title);
     return {
       id: node.id,
       parentId: node.parentId,
       urlId: doc.urlId ?? urlIdFromUrl(node.url),
-      title: doc.title || node.title || "Untitled",
+      title,
       updatedAt: doc.updatedAt ?? null,
       text,
     };
   });
 
   const collectionDescription = share.collection?.description
-    ? await localiseMedia(share.collection.description)
+    ? await localiseMedia(share.collection.description, "collection description")
     : "";
 
   const content = {
@@ -200,7 +387,17 @@ async function main() {
   }
 
   await writeFile(path.join(CACHE, "content.json"), JSON.stringify(content, null, 2));
-  console.log(`  saved ${documents.length} documents and ${[...mediaCache.keys()].length} media references`);
+  await writeFile(path.join(CACHE, "media-report.json"), JSON.stringify({ saved: savedNames.size, bytes: budget.used, dropped }, null, 2));
+  console.log(`  saved ${documents.length} documents and ${savedNames.size} media files (${(budget.used / 1048576).toFixed(1)} MB)`);
+  if (dropped.length) {
+    console.warn(`  ${dropped.length} media item(s) dropped:`);
+    for (const d of dropped) console.warn(`    - [${d.where}] ${d.url}: ${d.reason}`);
+    summary(
+      `### Media dropped (${dropped.length})\n\n| Page | URL | Reason |\n|---|---|---|\n${dropped
+        .map((d) => `| ${d.where.replace(/\|/g, "/")} | ${d.url} | ${d.reason.replace(/\|/g, "/")} |`)
+        .join("\n")}`
+    );
+  }
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

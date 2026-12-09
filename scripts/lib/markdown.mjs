@@ -7,7 +7,11 @@ import MarkdownIt from "markdown-it";
 import container from "markdown-it-container";
 
 const NOTICE_TYPES = ["info", "warning", "tip", "success", "notice"];
+// "./" and "../" pass here so that link_open can turn them into plain text.
 const SAFE_LINK = /^(https?:|mailto:|tel:|media:|mention:|\/|#|\.\/|\.\.\/)/i;
+// Names written by fetch.mjs (hash plus extension). No slashes or dot-dots.
+const MEDIA_NAME = /^[A-Za-z0-9_-]{1,64}\.[a-z0-9]{2,5}$/;
+const HEADING_ID_PREFIX = "h-";
 
 export function slugify(text) {
   return String(text)
@@ -17,7 +21,8 @@ export function slugify(text) {
     .replace(/&/g, " and ")
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
-    .slice(0, 80) || "page";
+    .slice(0, 80)
+    .replace(/^-+|-+$/g, "") || "page";
 }
 
 export const escapeHtml = (s) =>
@@ -37,7 +42,10 @@ export const escapeHtml = (s) =>
  */
 export function createRenderer({ resolveInternal, mediaUrl }) {
   const md = new MarkdownIt({ html: false, linkify: true, typographer: true, breaks: false });
-  md.validateLink = (url) => SAFE_LINK.test(url.trim()) && !/^(javascript|vbscript|data|file):/i.test(url.trim());
+  // Let every link through to the parser; link_open below swaps unsafe ones for
+  // plain text, so a bad link never shows up as raw markdown.
+  md.validateLink = () => true;
+  const isSafeHref = (href) => SAFE_LINK.test(href.trim()) && !/^(javascript|vbscript|data|file):/i.test(href.trim());
 
   for (const type of NOTICE_TYPES) {
     md.use(container, type, {
@@ -50,6 +58,51 @@ export function createRenderer({ resolveInternal, mediaUrl }) {
       },
     });
   }
+
+  // ==highlight== becomes <mark>. A real inline rule, so it never touches
+  // attributes, code or URLs.
+  md.inline.ruler.before("emphasis", "mark", (state, silent) => {
+    const { src, pos: start } = state;
+    if (src.charCodeAt(start) !== 0x3d || src.charCodeAt(start + 1) !== 0x3d || src.charCodeAt(start + 2) === 0x3d) return false;
+    if (/^\s|^$/.test(src.charAt(start + 2))) return false;
+    let end = src.indexOf("==", start + 2);
+    while (end !== -1 && (/\s/.test(src.charAt(end - 1)) || src.charCodeAt(end + 2) === 0x3d || end - start - 2 > 500)) {
+      if (end - start - 2 > 500) return false;
+      end = src.indexOf("==", end + 1);
+    }
+    if (end === -1 || end === start + 2) return false;
+    if (silent) return true;
+    const oldMax = state.posMax;
+    state.pos = start + 2;
+    state.posMax = end;
+    state.push("mark_open", "mark", 1);
+    state.md.inline.tokenize(state);
+    state.push("mark_close", "mark", -1);
+    state.pos = end + 2;
+    state.posMax = oldMax;
+    return true;
+  });
+
+  // Outline's markdown export writes line breaks inside table cells as <br>.
+  // That one tag is turned into a hard break; all other HTML stays off.
+  md.inline.ruler.before("html_inline", "br_tag", (state, silent) => {
+    const m = /^<br\s*\/?>/i.exec(state.src.slice(state.pos, state.pos + 8));
+    if (!m) return false;
+    if (!silent) state.push("hardbreak", "br", 0);
+    state.pos += m[0].length;
+    return true;
+  });
+
+  // Table alignment: markdown-it writes style="text-align:..." which the CSP
+  // blocks. Swap it for a class (align-left, align-center, align-right).
+  md.core.ruler.push("table-align", (state) => {
+    for (const token of state.tokens) {
+      if (token.type !== "th_open" && token.type !== "td_open") continue;
+      const m = /^text-align:\s*(left|center|right)\s*;?$/.exec(token.attrGet("style") ?? "");
+      token.attrs = (token.attrs ?? []).filter(([k]) => k !== "style");
+      if (m) token.attrJoin("class", `align-${m[1]}`);
+    }
+  });
 
   // Task lists: "- [ ] item" and "- [x] item"
   md.core.ruler.after("inline", "task-lists", (state) => {
@@ -70,16 +123,16 @@ export function createRenderer({ resolveInternal, mediaUrl }) {
 
   // Heading ids, collected per render into env.headings
   md.core.ruler.push("heading-ids", (state) => {
-    const used = new Map();
+    // Same scheme as Outline: h-<slug>, then h-<slug>-1, h-<slug>-1-1 ... for repeats.
+    const used = new Set(["main", "q", "toc-heading", "child-pages-heading", "search-status", "search-results"]);
     state.env.headings = [];
     const tokens = state.tokens;
     for (let i = 0; i < tokens.length; i++) {
       if (tokens[i].type !== "heading_open") continue;
       const text = tokens[i + 1].children.filter((t) => t.type === "text" || t.type === "code_inline").map((t) => t.content).join("");
-      let id = slugify(text);
-      const n = used.get(id) ?? 0;
-      used.set(id, n + 1);
-      if (n) id = `${id}-${n}`;
+      let id = HEADING_ID_PREFIX + slugify(text);
+      while (used.has(id)) id += "-1";
+      used.add(id);
       tokens[i].attrSet("id", id);
       const level = Number(tokens[i].tag.slice(1));
       if (level === 2 || level === 3) state.env.headings.push({ id, text, level });
@@ -93,6 +146,19 @@ export function createRenderer({ resolveInternal, mediaUrl }) {
     if (href.startsWith("mention:")) {
       token.tag = "span";
       token.attrs = [["class", "mention"]];
+      token.meta = { ...(token.meta || {}), mention: true };
+      return self.renderToken(tokens, idx, options);
+    }
+    if (!isSafeHref(href)) {
+      token.tag = "span";
+      token.attrs = [["class", "unpublished-link"], ["title", "This link is not available"]];
+      token.meta = { ...(token.meta || {}), mention: true };
+      return self.renderToken(tokens, idx, options);
+    }
+    if (/^\.{1,2}\//.test(href) || (href.startsWith("media:") && !MEDIA_NAME.test(href.slice(6)))) {
+      // Relative links cannot be resolved on this site: keep the text only.
+      token.tag = "span";
+      token.attrs = [["class", "unpublished-link"], ["title", "This link is not available"]];
       token.meta = { ...(token.meta || {}), mention: true };
       return self.renderToken(tokens, idx, options);
     }
@@ -132,7 +198,7 @@ export function createRenderer({ resolveInternal, mediaUrl }) {
   md.renderer.rules.image = (tokens, idx) => {
     const token = tokens[idx];
     const src = token.attrGet("src") ?? "";
-    if (!src.startsWith("media:")) return ""; // only locally hosted images
+    if (!src.startsWith("media:") || !MEDIA_NAME.test(src.slice(6))) return ""; // only locally hosted images
     const alt = token.content || "";
     const title = token.attrGet("title");
     const caption = title && !/^\s*=/.test(title) ? title : "";
@@ -146,13 +212,7 @@ export function createRenderer({ resolveInternal, mediaUrl }) {
   return {
     render(markdown) {
       const env = {};
-      // Outline writes highlights as ==text==; render them as <mark>.
-      // Code is left alone.
-      const html = md
-        .render(markdown ?? "", env)
-        .split(/(<pre[\s\S]*?<\/pre>|<code>[\s\S]*?<\/code>)/)
-        .map((part, i) => (i % 2 ? part : part.replace(/==([^=\n<>]{1,200})==/g, "<mark>$1</mark>")))
-        .join("");
+      const html = md.render(markdown ?? "", env);
       return { html, headings: env.headings ?? [] };
     },
   };
@@ -163,11 +223,11 @@ export function htmlToText(html) {
     .replace(/<(script|style)[\s\S]*?<\/\1>/gi, " ")
     .replace(/<[^>]+>/g, " ")
     .replace(/&nbsp;/g, " ")
-    .replace(/&amp;/g, "&")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, "&")
     .replace(/\s+/g, " ")
     .trim();
 }

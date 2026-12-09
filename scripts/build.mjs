@@ -1,17 +1,119 @@
 // Builds the static site in dist/ from .cache/content.json.
 
-import { copyFile, cp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { copyFile, cp, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { loadConfig, ROOT } from "./lib/config.mjs";
+import { loadConfig, ROOT, setOutput, summary } from "./lib/config.mjs";
 import { createRenderer, escapeHtml as e, htmlToText, slugify } from "./lib/markdown.mjs";
 import { layout } from "./lib/templates.mjs";
 
-const DIST = path.join(ROOT, "dist");
+const FINAL = path.join(ROOT, "dist");
+const DIST = path.join(ROOT, "dist.tmp"); // built here, then renamed, so a crash never leaves a partial dist/
 const CACHE = path.join(ROOT, ".cache");
 const config = loadConfig();
 const basePath = (process.env.BASE_PATH || "").replace(/\/$/, "");
 const u = (p) => `${basePath}${p}`;
+
+// Top-level names that no page may take.
+const RESERVED = ["search", "media", "assets", "404", "d"];
+const MAX_SHRINK = 0.3; // fail if the page count falls by more than this share
+const HEARTBEAT_HOURS = 12; // redeploy at least this often, so build-info.json stays fresh
+const SAFE_PATH = /^\/(?:[a-z0-9]+(?:-[a-z0-9]+)*\/)*$/;
+const SAFE_KEY = /^[A-Za-z0-9_-]{1,64}$/;
+
+
+// ------------------------------------------------ previous build, redirects
+
+// The previous site is the only memory between builds (nothing is committed).
+// Returns { state: "ok", json } | { state: "none" } (404: first deploy) | { state: "unknown" }.
+// Only looked up inside GitHub Actions, or when PREVIOUS_SITE_URL is set, so
+// local builds and tests never touch the network.
+async function fetchPrevious(name) {
+  const root = process.env.PREVIOUS_SITE_URL || (process.env.GITHUB_ACTIONS ? config.siteUrl : "");
+  if (!root) return { state: "unknown" };
+  try {
+    const res = await fetch(`${root.replace(/\/$/, "")}/${name}?t=${Date.now()}`, {
+      redirect: "follow",
+      signal: AbortSignal.timeout(15_000),
+      headers: { "cache-control": "no-cache" },
+    });
+    if (res.status === 404) return { state: "none" };
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return { state: "ok", json: await res.json() };
+  } catch (err) {
+    console.warn(`  ! could not read previous ${name}: ${err.message}`);
+    return { state: "unknown" };
+  }
+}
+
+export function contentHash(content, commit) {
+  return createHash("sha256")
+    .update(JSON.stringify({ ...content, fetchedAt: undefined }))
+    .update("\n")
+    .update(commit ?? "")
+    .digest("hex");
+}
+
+// Decides whether this build should be deployed.
+export function decideDeploy({ prev, hash, force, withdrawn, now = Date.now() }) {
+  if (withdrawn) return { deploy: true, reason: "content withdrawn" };
+  if (force) return { deploy: true, reason: "forced (push or manual run)" };
+  if (!prev) return { deploy: true, reason: "no previous build-info" };
+  if (prev.contentHash !== hash) return { deploy: true, reason: "content changed" };
+  const builtAt = Date.parse(prev.builtAt);
+  if (!(now - builtAt < HEARTBEAT_HOURS * 3600_000)) return { deploy: true, reason: `previous deploy older than ${HEARTBEAT_HOURS}h` };
+  return { deploy: false, reason: "content unchanged" };
+}
+
+export function checkShrink({ prevPages, pages, allow }) {
+  if (!Number.isFinite(prevPages) || prevPages <= 0) return;
+  if (pages < prevPages * (1 - MAX_SHRINK)) {
+    const msg = `Page count fell from ${prevPages} to ${pages} (more than ${MAX_SHRINK * 100}%).`;
+    if (!allow) throw new Error(`${msg} Not deploying. Re-run with ALLOW_SHRINK=1 (workflow input allow_shrink) if this is intended.`);
+    console.warn(`  ! ${msg} Allowed by ALLOW_SHRINK.`);
+  }
+}
+
+const redirectPage = (target) => {
+  const abs = config.siteUrl + target.replace(basePath, "");
+  return `<!doctype html>
+<html lang="en-GB"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'">
+<meta name="robots" content="noindex, nofollow">
+<title>Redirecting</title>
+<link rel="canonical" href="${e(abs)}">
+<meta http-equiv="refresh" content="0; url=${e(target)}">
+</head><body><p>This page has moved. <a href="${e(target)}">Continue to the new address</a>.</p></body></html>
+`;
+};
+
+async function writeRedirect(sitePath, target) {
+  // sitePath is checked against SAFE_PATH by callers, so it cannot leave dist/.
+  const out = path.join(DIST, sitePath, "index.html");
+  if (existsSync(out)) return false;
+  await mkdir(path.dirname(out), { recursive: true });
+  await writeFile(out, redirectPage(target));
+  return true;
+}
+
+// Old paths that should redirect: paths.json from the last build, plus the
+// aliases it carried, for every doc whose path has changed.
+function computePaths(tree, prevPaths) {
+  const docs = {};
+  const current = new Set(tree.flat.map((d) => d.path));
+  const prevDocs = prevPaths?.docs && typeof prevPaths.docs === "object" ? prevPaths.docs : {};
+  for (const d of tree.flat) {
+    const key = d.urlId || d.id;
+    if (!SAFE_KEY.test(key)) continue;
+    const prev = prevDocs[key];
+    const old = [prev?.path, ...(Array.isArray(prev?.aliases) ? prev.aliases : [])]
+      .filter((p) => typeof p === "string" && SAFE_PATH.test(p) && !RESERVED.includes(p.split("/")[1]))
+      .filter((p) => p !== d.path && !current.has(p));
+    docs[key] = { path: d.path, aliases: [...new Set(old)].slice(0, 20) };
+  }
+  return docs;
+}
 
 export function buildTree(content) {
   const byId = new Map(content.documents.map((d) => [d.id, { ...d, children: [] }]));
@@ -24,7 +126,7 @@ export function buildTree(content) {
   }
   // Assign unique paths from titles, nested under parents.
   const assign = (docs, prefix, parent) => {
-    const used = new Set(["search", "media", "assets", "404"]);
+    const used = new Set(RESERVED);
     for (const doc of docs) {
       let slug = slugify(doc.title);
       for (let n = 2; used.has(slug); n++) slug = `${slugify(doc.title)}-${n}`;
@@ -68,17 +170,44 @@ function breadcrumbs(doc) {
 }
 
 const formatDate = (iso) =>
-  iso ? new Date(iso).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "Europe/London" }) : "";
+  iso && !Number.isNaN(new Date(iso).getTime()) ? new Date(iso).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "Europe/London" }) : "";
 
 async function main() {
   const content = JSON.parse(await readFile(path.join(CACHE, "content.json"), "utf8"));
+  const commit = process.env.GITHUB_SHA ?? null;
+  const hash = contentHash(content, commit);
+  const prevInfo = await fetchPrevious("build-info.json");
+  const prev = prevInfo.state === "ok" && prevInfo.json && typeof prevInfo.json === "object" ? prevInfo.json : null;
+  const force = process.env.FORCE_DEPLOY === "1";
+
+  await rm(DIST, { recursive: true, force: true });
+  await mkdir(DIST, { recursive: true });
+
+  if (content.withdrawn) {
+    await buildHolding(content, hash, commit);
+    await finish();
+    setOutput("deploy", "true");
+    setOutput("withdrawn", "true");
+    setOutput("pages", "0");
+    console.log("Built holding site (content withdrawn).");
+    return;
+  }
+
   const tree = buildTree(content);
   if (tree.flat.length < config.minPages) {
     throw new Error(`Only ${tree.flat.length} pages; minimum is ${config.minPages}. Not building.`);
   }
+  if (prev && !prev.withdrawn) {
+    checkShrink({ prevPages: Number(prev.pages), pages: tree.flat.length, allow: process.env.ALLOW_SHRINK === "1" });
+  }
+  const prevPathsRes = await fetchPrevious("paths.json");
+  const pathDocs = computePaths(tree, prevPathsRes.state === "ok" ? prevPathsRes.json : null);
 
   const resolveInternal = (href) => {
     // /s/<shareId>/doc/<slug>-<urlId>#anchor  or  /doc/<slug>-<urlId>
+    // Links into another share are not ours: send them to Outline itself.
+    const share = /^\/s\/([^/?#]+)/.exec(href);
+    if (share && share[1] !== config.shareId) return config.outlineBaseUrl.replace(/\/$/, "") + href;
     const m = /^(?:\/s\/[^/]+)?\/doc\/(?:[^#?]*-)?([A-Za-z0-9]{10})(?:[?][^#]*)?(#.*)?$/.exec(href);
     if (m) {
       const target = tree.byUrlId.get(m[1]);
@@ -89,9 +218,6 @@ async function main() {
     return null;
   };
   const renderer = createRenderer({ resolveInternal, mediaUrl: (name) => u(`/media/${encodeURIComponent(name)}`) });
-
-  await rm(DIST, { recursive: true, force: true });
-  await mkdir(DIST, { recursive: true });
 
   const searchIndex = [];
   const pageCommon = { config, u, basePath };
@@ -113,7 +239,7 @@ async function main() {
             .map((h) => `<li><a href="#${e(h.id)}">${e(h.text)}</a></li>`)
             .join("")}</ul></nav>`
         : "";
-    const updated = doc.updatedAt ? `<p class="page-meta">Last updated ${e(formatDate(doc.updatedAt))}</p>` : "";
+    const updated = formatDate(doc.updatedAt) ? `<p class="page-meta">Last updated ${e(formatDate(doc.updatedAt))}</p>` : "";
     const editLink = doc.urlId
       ? `<a class="edit-link" href="${e(`${config.outlineBaseUrl}/doc/${doc.urlId}`)}" rel="nofollow">Edit this page in Outline <span class="visually-hidden">(Oxford Insights staff only)</span></a>`
       : "";
@@ -194,7 +320,44 @@ async function main() {
     })
   );
 
-  // Assets
+  // Stable URLs: /d/<urlId>/ always points at the document's current path,
+  // and old paths (from the previous paths.json) redirect to the new one.
+  let redirects = 0;
+  for (const d of tree.flat) {
+    if (d.urlId && SAFE_KEY.test(d.urlId) && (await writeRedirect(`/d/${d.urlId}/`, u(d.path)))) redirects++;
+  }
+  for (const d of tree.flat) {
+    const entry = pathDocs[d.urlId || d.id];
+    for (const old of entry?.aliases ?? []) if (await writeRedirect(old, u(d.path))) redirects++;
+  }
+  await writeFile(path.join(DIST, "paths.json"), JSON.stringify({ version: 1, docs: pathDocs }));
+
+  await copyAssets();
+  if (existsSync(path.join(CACHE, "media"))) {
+    await mkdir(path.join(DIST, "media"), { recursive: true });
+    for (const f of await readdir(path.join(CACHE, "media"))) {
+      await copyFile(path.join(CACHE, "media", f), path.join(DIST, "media", f));
+    }
+  }
+  await writeFile(path.join(DIST, "assets", "search-index.json"), JSON.stringify(searchIndex));
+  await writeRobots(tree.flat.map((d) => d.path));
+  const decision = decideDeploy({ prev, hash, force, withdrawn: false });
+  await writeBuildInfo({ content, hash, commit, pages: tree.flat.length, withdrawn: false });
+  await finish();
+  setOutput("deploy", decision.deploy ? "true" : "false");
+  setOutput("withdrawn", "false");
+  setOutput("pages", tree.flat.length);
+  setOutput("content_hash", hash);
+  summary(`### Build\n${tree.flat.length} pages, ${redirects} redirects. Deploy: **${decision.deploy}** (${decision.reason}).`);
+  console.log(`Built ${tree.flat.length} pages into dist/ (${redirects} redirects). Deploy: ${decision.deploy} (${decision.reason}).`);
+}
+
+async function finish() {
+  await rm(FINAL, { recursive: true, force: true });
+  await rename(DIST, FINAL);
+}
+
+async function copyAssets() {
   await cp(path.join(ROOT, "src", "assets"), path.join(DIST, "assets"), { recursive: true });
   const fontDir = path.join(ROOT, "node_modules", "@fontsource", "source-sans-3", "files");
   await mkdir(path.join(DIST, "assets", "fonts"), { recursive: true });
@@ -204,34 +367,41 @@ async function main() {
       await copyFile(path.join(fontDir, f), path.join(DIST, "assets", "fonts", f));
     }
   }
-  if (existsSync(path.join(CACHE, "media"))) {
-    await mkdir(path.join(DIST, "media"), { recursive: true });
-    for (const f of await readdir(path.join(CACHE, "media"))) {
-      await copyFile(path.join(CACHE, "media", f), path.join(DIST, "media", f));
-    }
-  }
-  await writeFile(path.join(DIST, "assets", "search-index.json"), JSON.stringify(searchIndex));
+}
 
-  // Indexing controls, custom domain and build record
+async function writeRobots(paths) {
   if (config.allowIndexing) {
     await writeFile(path.join(DIST, "robots.txt"), `User-agent: *\nAllow: /\nSitemap: ${config.siteUrl}/sitemap.xml\n`);
-    const urls = ["/", ...tree.flat.map((d) => d.path)]
-      .map((p) => `<url><loc>${e(config.siteUrl + p)}</loc></url>`)
-      .join("");
+    const urls = ["/", ...paths].map((p) => `<url><loc>${e(config.siteUrl + p)}</loc></url>`).join("");
     await writeFile(path.join(DIST, "sitemap.xml"), `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${urls}</urlset>\n`);
   } else {
     await writeFile(path.join(DIST, "robots.txt"), "User-agent: *\nDisallow: /\n");
   }
-  if (!basePath && /^https:\/\/[^/]+$/.test(config.siteUrl) && !config.siteUrl.endsWith(".github.io")) {
-    await writeFile(path.join(DIST, "CNAME"), `${new URL(config.siteUrl).host}\n`);
-  }
   await writeFile(path.join(DIST, ".nojekyll"), "");
+}
+
+async function writeBuildInfo({ content, hash, commit, pages, withdrawn }) {
   await writeFile(
     path.join(DIST, "build-info.json"),
-    JSON.stringify({ fetchedAt: content.fetchedAt, builtAt: new Date().toISOString(), pages: tree.flat.length, commit: process.env.GITHUB_SHA ?? null })
+    JSON.stringify({ fetchedAt: content.fetchedAt, builtAt: new Date().toISOString(), pages, commit, contentHash: hash, withdrawn })
   );
+}
 
-  console.log(`Built ${tree.flat.length} pages into dist/`);
+// Minimal site shown when the Outline share has been revoked: no content,
+// no media, no search index.
+async function buildHolding(content, hash, commit) {
+  const pageCommon = { config, u, basePath };
+  const body = `<article class="prose"><h1>The playbook is unavailable</h1><p>The ${e(config.siteTitle)} is not available at the moment. Please check back later.</p></article>`;
+  await writeFile(path.join(DIST, "index.html"), layout({ ...pageCommon, title: config.siteTitle, isHome: true, description: "This site is unavailable.", nav: "", body, canonicalPath: "/", noindex: true }));
+  await writeFile(
+    path.join(DIST, "404.html"),
+    layout({ ...pageCommon, title: "Unavailable", description: "This site is unavailable.", nav: "", body, canonicalPath: "/404.html", noindex: true })
+  );
+  await copyAssets();
+  await writeFile(path.join(DIST, "paths.json"), JSON.stringify({ version: 1, docs: {} }));
+  await writeFile(path.join(DIST, "robots.txt"), "User-agent: *\nDisallow: /\n");
+  await writeFile(path.join(DIST, ".nojekyll"), "");
+  await writeBuildInfo({ content, hash, commit, pages: 0, withdrawn: true });
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

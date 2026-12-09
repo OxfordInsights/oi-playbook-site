@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -15,4 +15,19 @@ export function loadConfig() {
     siteUrl: (process.env.SITE_URL || file.siteUrl).replace(/\/$/, ""),
     minPages: Number(process.env.MIN_PAGES || file.minPages || 1),
   };
+}
+
+// Writes a step output for GitHub Actions. Outside Actions this does nothing.
+export function setOutput(name, value) {
+  const file = process.env.GITHUB_OUTPUT;
+  if (!file) return;
+  const text = String(value);
+  if (/[\r\n]/.test(text)) throw new Error(`Output ${name} must be a single line`);
+  appendFileSync(file, `${name}=${text}\n`);
+}
+
+// Adds Markdown to the run summary page in Actions. Outside Actions this does nothing.
+export function summary(markdown) {
+  const file = process.env.GITHUB_STEP_SUMMARY;
+  if (file) appendFileSync(file, `${markdown}\n`);
 }
