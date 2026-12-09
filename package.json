@@ -12,7 +12,11 @@
     "build": "node scripts/build.mjs",
     "start": "node scripts/fetch.mjs && node scripts/build.mjs",
     "preview": "node scripts/serve.mjs",
-    "test": "node --test test/"
+    "test": "node --test \"test/*.test.mjs\"",
+    "test:unit": "node --test test/unit.test.mjs",
+    "test:e2e": "node --test test/e2e.test.mjs test/failure.test.mjs test/security.test.mjs",
+    "test:mock": "node test/mock-outline.mjs",
+    "test:visual": "node test/build-fixture-site.mjs && python3 test/visual_check.py test-results/site"
   },
   "license": "MIT",
   "dependencies": {
