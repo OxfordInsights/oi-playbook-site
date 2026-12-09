@@ -1,0 +1,13 @@
+{
+  "siteTitle": "Oxford Insights Playbook",
+  "organisation": "Oxford Insights",
+  "siteUrl": "https://playbook.oxfordinsights.com",
+  "outlineBaseUrl": "https://oxfordinsights.getoutline.com",
+  "shareId": "REPLACE-WITH-PUBLIC-SHARE-ID",
+  "minPages": 3,
+  "allowIndexing": false,
+  "footerLinks": [
+    { "text": "oxfordinsights.com", "href": "https://oxfordinsights.com" }
+  ],
+  "licenceText": "Unless stated otherwise, content is © Oxford Insights."
+}

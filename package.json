@@ -1,0 +1,25 @@
+{
+  "name": "oi-playbook-site",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Public, OI-branded website for the Oxford Insights Playbook, built from the shared Outline collection",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "fetch": "node scripts/fetch.mjs",
+    "build": "node scripts/build.mjs",
+    "start": "node scripts/fetch.mjs && node scripts/build.mjs",
+    "preview": "node scripts/serve.mjs",
+    "test": "node --test test/"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "markdown-it": "14.3.3",
+    "markdown-it-container": "4.0.0"
+  },
+  "devDependencies": {
+    "@fontsource/source-sans-3": "5.3.2"
+  }
+}
