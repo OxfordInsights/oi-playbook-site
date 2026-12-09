@@ -391,11 +391,18 @@ async function fetchShare(entry) {
   try {
     share = await api("shares.info", { id: entry.id });
   } catch (err) {
-    if (isWithdrawn(err)) {
-      console.warn(`  ! share ${entry.id} is withdrawn (HTTP ${err.status})`);
-      return { withdrawn: true, id: entry.id, reason: `HTTP ${err.status}` };
+    if (!isWithdrawn(err)) throw err;
+    // Confirm before dropping a section: ask again after a pause, so one
+    // spurious answer from Outline can't take a collection off the site.
+    const pause = Number(process.env.WITHDRAW_CONFIRM_MS ?? (process.env.OUTLINE_ALLOW_HTTP === "1" ? 0 : 5000));
+    await new Promise((r) => setTimeout(r, pause));
+    try {
+      share = await api("shares.info", { id: entry.id });
+    } catch (again) {
+      if (!isWithdrawn(again)) throw again;
+      console.warn(`  ! share ${entry.id} is withdrawn (HTTP ${again.status}, confirmed twice)`);
+      return { withdrawn: true, id: entry.id, reason: `HTTP ${again.status}` };
     }
-    throw err;
   }
   if (!share.sharedTree || !share.collection) throw new Error(`Share ${entry.id} is not a collection share with a document tree.`);
   const nodes = flatten(share.sharedTree.children);

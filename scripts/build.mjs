@@ -150,9 +150,12 @@ export function buildTree(content) {
   }));
   const sectionByShare = new Map(sections.map((x) => [x.shareId, x]));
   const byId = new Map(content.documents.map((d) => [d.id, { ...d, children: [] }]));
+  const placed = new Set();
   for (const id of content.order) {
     const doc = byId.get(id);
-    if (!doc) continue;
+    // A document id can only be placed once, even if two shares list it.
+    if (!doc || placed.has(id)) continue;
+    placed.add(id);
     const parent = (doc.parentId && byId.get(doc.parentId)) || sectionByShare.get(doc.shareId);
     if (parent) parent.children.push(doc);
   }
