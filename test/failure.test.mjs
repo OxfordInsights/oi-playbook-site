@@ -83,7 +83,7 @@ describe("failure safety: fetch", () => {
 });
 
 describe("takedown: share revoked", () => {
-  for (const [name, id] of [["404 (unknown share)", "no-such-share"], ["404", "status-404"], ["403", "status-403"], ["401", "status-401"]]) {
+  for (const [name, id] of [["404 (unknown share)", "no-such-share"], ["404", "status-404"], ["403 authorization_error", "status-403"]]) {
     test(`HTTP ${name}: fetch exits 0 with a withdrawn marker, build deploys a holding site`, async () => {
       const sb = await makeSandbox();
       try {
@@ -114,6 +114,70 @@ describe("takedown: share revoked", () => {
       }
     });
   }
+
+  for (const [name, id] of [
+    ["401 authentication_required", "status-401"],
+    ["404 with an unknown error id", "status-404-other"],
+    ["403 with an unknown error id", "status-403-other"],
+    ["404 with an HTML body (proxy page)", "status-404-html"],
+  ]) {
+    test(`${name} is an ordinary failure: non-zero exit, no holding site, dist/ untouched`, { timeout: 60_000 }, async () => {
+      const sb = await makeSandbox();
+      try {
+        await seedLive(sb);
+        const f = await node(sb, "fetch.mjs", outlineEnv(mock, id));
+        assert.notEqual(f.code, 0, f.stdout);
+        assert.match(f.stderr, /FETCH FAILED/);
+        assert.equal(await exists(path.join(sb.cache, "content.json")), false);
+        assert.equal(await read(sb.dist, "index.html"), "LIVE SITE");
+      } finally {
+        await sb.cleanup();
+      }
+    });
+  }
+
+  test("alert=true on the first withdrawn build, alert=false and deploy=false on the next while the holding site is live", async () => {
+    const sb = await makeSandbox();
+    const m = await startMock();
+    try {
+      const out1 = path.join(sb.dir, "out1.txt");
+      const env1 = outlineEnv(m, "status-404", { GITHUB_OUTPUT: out1, PREVIOUS_SITE_URL: `${m.origin}/prev` });
+      assert.equal((await node(sb, "fetch.mjs", env1)).code, 0);
+      assert.equal((await node(sb, "build.mjs", env1)).code, 0);
+      const o1 = await read(out1);
+      assert.match(o1, /^alert=true$/m);
+      assert.match(o1, /^deploy=true$/m);
+      // the live site is now the holding page
+      m.setPrevious({ buildInfo: await read(sb.dist, "build-info.json"), paths: await read(sb.dist, "paths.json") });
+      const out2 = path.join(sb.dir, "out2.txt");
+      const env2 = outlineEnv(m, "status-404", { GITHUB_OUTPUT: out2, PREVIOUS_SITE_URL: `${m.origin}/prev` });
+      assert.equal((await node(sb, "fetch.mjs", env2)).code, 0);
+      assert.equal((await node(sb, "build.mjs", env2)).code, 0);
+      const o2 = await read(out2);
+      assert.match(o2, /^alert=false$/m);
+      assert.match(o2, /^withdrawn=true$/m);
+      assert.match(o2, /^deploy=false$/m);
+      // a manual run still redeploys the holding site
+      const out3 = path.join(sb.dir, "out3.txt");
+      assert.equal((await node(sb, "build.mjs", { ...env2, GITHUB_OUTPUT: out3, FORCE_DEPLOY: "1" })).code, 0);
+      assert.match(await read(out3), /^deploy=true$/m);
+    } finally {
+      await m.close();
+      await sb.cleanup();
+    }
+  });
+
+  test("normal builds report alert=false", async () => {
+    const sb = await makeSandbox();
+    try {
+      const out = path.join(sb.dir, "out.txt");
+      const r = await fetchAndBuild(sb, mock, shareId, { GITHUB_OUTPUT: out });
+      assert.equal(r.build.code, 0);
+      assert.match(await read(out), /^alert=false$/m);
+    } finally {
+      await sb.cleanup();
+    }
+  });
 
   test("GITHUB_OUTPUT gets withdrawn=true and deploy=true", async () => {
     const sb = await makeSandbox();
@@ -187,6 +251,22 @@ describe("failure safety: build", () => {
       assert.notEqual(b.code, 0);
       assert.match(b.stderr, /Only 2 pages; minimum is 3/);
       assert.equal(await read(sb.dist, "index.html"), "LIVE SITE");
+    } finally {
+      await sb.cleanup();
+    }
+  });
+
+  test("dist.old: the swap leaves no dist.old behind and clears one left by a crashed run", async () => {
+    const sb = await makeSandbox();
+    try {
+      await mkdir(path.join(sb.dir, "dist.old"), { recursive: true });
+      await writeFile(path.join(sb.dir, "dist.old", "junk.html"), "JUNK");
+      await seedLive(sb);
+      const r = await fetchAndBuild(sb, mock, shareId);
+      assert.equal(r.build.code, 0, r.build.stderr);
+      assert.equal(await exists(path.join(sb.dir, "dist.old")), false);
+      assert.equal(await exists(path.join(sb.dir, "dist.tmp")), false);
+      assert.match(await read(sb.dist, "index.html"), /Sample Playbook/);
     } finally {
       await sb.cleanup();
     }

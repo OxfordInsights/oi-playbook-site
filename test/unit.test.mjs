@@ -1,7 +1,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { createRenderer, escapeHtml, htmlToText, slugify } from "../scripts/lib/markdown.mjs";
-import { urlIdFromUrl } from "../scripts/fetch.mjs";
+import { isPrivateIp, isWithdrawn, urlIdFromUrl } from "../scripts/fetch.mjs";
 import { buildTree } from "../scripts/build.mjs";
 
 const render = (md, opts = {}) =>
@@ -275,16 +275,12 @@ describe("renderer: tables, relative links, media names", () => {
 
 describe("renderer: highlight edge cases", () => {
   test("highlight inside emphasis", () => assert.match(render("**==a==**").html, /<strong><mark>a<\/mark><\/strong>/));
-  test("a highlight inside link text does not crash the renderer", {
-    todo: "BUG: scripts/lib/markdown.mjs 'mark' rule returns true in silent mode without advancing state.pos, so markdown-it throws \"inline rule didn't increment state.pos\" for [==a==](url); one such link in Outline fails the whole build",
-  }, () => {
+  test("a highlight inside link text renders as <a><mark>", () => {
     assert.match(render("[==a==](https://x.org)").html, /<a [^>]*><mark>a<\/mark><\/a>/);
     assert.match(render("[x ==a== y](https://x.org) and ![i ==b==](media:0123456789abcdef0123.png)").html, /<mark>a<\/mark>/);
   });
-  test("a highlight inside a link label does not throw even if not rendered", {
-    todo: "BUG: same as above",
-  }, () => assert.doesNotThrow(() => render("[==a==](https://x.org)")));
-  test("=== is not a highlight", { todo: "BUG: 'mark' rule does not check the preceding character, so ===a=== renders =<mark>a=</mark>" }, () => {
+  test("a highlight inside a link label does not throw", () => assert.doesNotThrow(() => render("[==a==](https://x.org)")));
+  test("=== is not a highlight", () => {
     assert.doesNotMatch(render("===a===").html, /<mark>/);
   });
   test("spaces inside are not highlights", () => {
@@ -294,5 +290,22 @@ describe("renderer: highlight edge cases", () => {
   test("does not span paragraphs and is bounded in length", () => {
     assert.doesNotMatch(render("==a\n\nb==").html, /<mark>/);
     assert.doesNotMatch(render(`==${"x".repeat(600)}==`).html, /<mark>/);
+  });
+});
+
+describe("isPrivateIp", () => {
+  const yes = ["0.0.0.0", "10.0.0.1", "10.255.255.255", "127.0.0.1", "127.1.2.3", "169.254.169.254", "172.16.0.1", "172.31.255.255", "192.168.0.1", "100.64.0.1", "100.127.255.255",
+    "192.0.0.1", "198.18.0.1", "198.19.255.255", "224.0.0.1", "255.255.255.255", "168.63.129.16",
+    "::1", "::", "fc00::1", "fd12:3456::1", "fe80::1", "febf::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:7f00:1", "64:ff9b::1", "ff02::1", "not an ip", ""];
+  const no = ["93.184.216.34", "8.8.8.8", "1.1.1.1", "172.15.255.255", "172.32.0.0", "100.63.255.255", "100.128.0.0", "198.17.0.1", "198.20.0.0", "169.253.0.1", "11.0.0.1", "223.255.255.255", "::ffff:8.8.8.8", "2606:4700:4700::1111", "2001:db8::1"];
+  for (const ip of yes) test(`${JSON.stringify(ip)} is private`, () => assert.equal(isPrivateIp(ip), true));
+  for (const ip of no) test(`${ip} is public`, () => assert.equal(isPrivateIp(ip), false));
+});
+
+describe("isWithdrawn", () => {
+  test("only a real API error counts; look-alikes and junk do not", () => {
+    for (const v of [null, undefined, {}, "x", 404, new Error("x"), Object.assign(new Error("x"), { status: 404, errorId: "not_found" }), { status: 403, errorId: "authorization_error" }]) {
+      assert.equal(isWithdrawn(v), false, String(v));
+    }
   });
 });

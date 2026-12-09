@@ -37,7 +37,12 @@ function sharedTree(share) {
 }
 
 // Shares that answer with a fixed status, to test revocation handling.
-for (const status of [401, 403, 404]) SHARES[`status-${status}`] = { shareId: `status-${status}`, forceStatus: status, collection: { name: "x" }, docs: [] };
+// Outline's real revocation answers: 404 "not_found" and 403 "authorization_error". Anything else is an ordinary failure.
+const ERR_IDS = { 401: "authentication_required", 403: "authorization_error", 404: "not_found" };
+for (const status of [401, 403, 404]) SHARES[`status-${status}`] = { shareId: `status-${status}`, forceStatus: status, forceError: ERR_IDS[status], collection: { name: "x" }, docs: [] };
+SHARES["status-404-other"] = { shareId: "status-404-other", forceStatus: 404, forceError: "not_a_known_id", collection: { name: "x" }, docs: [] };
+SHARES["status-403-other"] = { shareId: "status-403-other", forceStatus: 403, forceError: "forbidden", collection: { name: "x" }, docs: [] };
+SHARES["status-404-html"] = { shareId: "status-404-html", forceStatus: 404, forceBody: "<html>proxy says no</html>", collection: { name: "x" }, docs: [] };
 
 // startMock({ overrides }) replaces or adds shares for one server instance.
 // startMock().setPrevious({ buildInfo, paths }) serves the "previous site" at <origin>/prev/ for PREVIOUS_SITE_URL.
@@ -88,7 +93,7 @@ export async function startMock({ port = 0, overrides = {} } = {}) {
       if (url.pathname === "/api/shares.info") {
         calls.sharesInfo.push(body.id);
         const share = shares[body.id];
-        if (share?.forceStatus) return send(share.forceStatus, { ok: false, error: "x" });
+        if (share?.forceStatus) return send(share.forceStatus, share.forceBody ?? { ok: false, error: share.forceError ?? "x" });
         if (!share) return send(404, { ok: false, error: "not_found", message: "Share not found" });
         if (share.flaky) {
           const n = (flakyHits.get(body.id) ?? 0) + 1;

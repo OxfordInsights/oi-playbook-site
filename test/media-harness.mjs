@@ -3,7 +3,8 @@
 // Env: HARNESS = JSON { markdown, routes: { "<url>": { status, headers, body: {b64}|{text}|{chunk,size,count} } } }
 import { mkdir, readdir } from "node:fs/promises";
 
-const { markdown, routes } = JSON.parse(process.env.HARNESS);
+const { markdown, routes, dns = {} } = JSON.parse(process.env.HARNESS);
+const lookups = [];
 const calls = [];
 let pulls = 0;
 
@@ -31,8 +32,14 @@ globalThis.fetch = async (input, init = {}) => {
   return new Response(body, { status: r.status ?? 200, headers });
 };
 
-const { localiseMedia } = await import("./scripts/fetch.mjs");
+const { localiseMedia, setResolver } = await import("./scripts/fetch.mjs");
+// Default: every name resolves to a public address. dns: { host: [addr, ...] | "fail" } overrides.
+setResolver(async (host) => {
+  lookups.push(host);
+  if (dns[host] === "fail") throw new Error("ENOTFOUND");
+  return (dns[host] ?? ["93.184.216.34"]).map((address) => ({ address }));
+});
 await mkdir(new URL("./.cache/media", import.meta.url), { recursive: true });
 const out = await localiseMedia(markdown, "harness");
 const files = await readdir(new URL("./.cache/media", import.meta.url));
-console.log(JSON.stringify({ out, files, calls, pulls }));
+console.log(JSON.stringify({ out, files, calls, pulls, lookups }));

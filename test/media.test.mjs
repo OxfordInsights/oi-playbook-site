@@ -14,13 +14,13 @@ const png = { b64: PNG.toString("base64") };
 const ok = (type, body) => ({ status: 200, headers: { "content-type": type }, body });
 const redirect = (to, status = 302) => ({ status, headers: { location: to } });
 
-async function harness(markdown, routes, env = {}) {
+async function harness(markdown, routes, env = {}, dns = {}) {
   const sb = await makeSandbox();
   try {
     await copyFile(path.join(REPO, "test", "media-harness.mjs"), path.join(sb.dir, "media-harness.mjs"));
     const { stdout, stderr } = await run(process.execPath, [path.join(sb.dir, "media-harness.mjs")], {
       cwd: sb.dir,
-      env: { PATH: process.env.PATH, OUTLINE_BASE_URL: BASE, OUTLINE_SHARE_ID: "x", HARNESS: JSON.stringify({ markdown, routes }), ...env },
+      env: { PATH: process.env.PATH, OUTLINE_BASE_URL: BASE, OUTLINE_SHARE_ID: "x", HARNESS: JSON.stringify({ markdown, routes, dns }), ...env },
       timeout: 60_000,
     });
     return { ...JSON.parse(stdout), stderr };
@@ -95,6 +95,41 @@ describe("media: redirects", () => {
     const r = await harness(md, {});
     assert.equal(r.out.trim(), "");
     assert.deepEqual(r.calls, []);
+  });
+
+  test("a public name that resolves to a private address is dropped, before any request", async () => {
+    for (const addrs of [["10.0.0.5"], ["169.254.169.254"], ["127.0.0.1"], ["168.63.129.16"], ["::1"], ["93.184.216.34", "10.0.0.5"], []]) {
+      const r = await harness(img("https://images.example.org/p.png"), { "https://images.example.org/p.png": ok("image/png", png) }, {}, { "images.example.org": addrs });
+      assert.equal(r.out, "", JSON.stringify(addrs));
+      assert.deepEqual(r.calls, [], JSON.stringify(addrs));
+      assert.deepEqual(r.lookups, ["images.example.org"]);
+    }
+  });
+
+  test("a DNS failure drops the image without a request", async () => {
+    const r = await harness(img("https://images.example.org/p.png"), { "https://images.example.org/p.png": ok("image/png", png) }, {}, { "images.example.org": "fail" });
+    assert.equal(r.out, "");
+    assert.deepEqual(r.calls, []);
+    assert.match(r.stderr, /dns lookup failed/);
+  });
+
+  test("DNS is checked again for every redirect hop", async () => {
+    const r = await harness(img("/api/files.get?key=a&sig=1"), {
+      [FILE]: redirect("https://cdn.example.test/a"),
+      "https://cdn.example.test/a": ok("image/png", png),
+    }, {}, { "cdn.example.test": ["10.9.9.9"] });
+    assert.equal(r.out, "");
+    assert.ok(!r.calls.some((c) => c.url.includes("cdn.example.test")));
+    assert.deepEqual(r.lookups, ["outline.example.test", "cdn.example.test"]);
+  });
+
+  test("literal public IP needs no DNS lookup; literal private IP is dropped", async () => {
+    const r = await harness(`${img("https://93.184.216.34/a.png")}${img("https://[2606:4700:4700::1111]/b.png")}${img("https://10.1.1.1/c.png")}`, {
+      "https://93.184.216.34/a.png": ok("image/png", png),
+      "https://[2606:4700:4700::1111]/b.png": ok("image/png", png),
+    });
+    assert.equal((r.out.match(/media:/g) || []).length, 2);
+    assert.deepEqual(r.lookups, []);
   });
 
   test("a public DNS name is allowed (control)", async () => {
@@ -262,21 +297,26 @@ describe("media: code is left alone", () => {
     assert.deepEqual(r.calls, []);
   });
 
-  test("multi-line fenced block is left alone, and an image after it is still localised", {
-    todo: "BUG: scripts/fetch.mjs splitCode(): the fence regex uses the m flag, so `$` ends the block at the end of its first line",
-  }, async () => {
+  test("multi-line fenced block is left alone, and an image after it is still localised", async () => {
     const md = `\`\`\`\nline one\n${IMG}\nline three\n\`\`\`\n\nafter ${IMG}`;
     const r = await harness(md, routes);
     assert.ok(r.out.includes(`line one\n${IMG}\nline three`), r.out);
     assert.match(r.out, /after !\[x\]\(media:[0-9a-f]{20}\.png\)$/);
   });
 
-  test("multi-line code containing a failing image is not edited", {
-    todo: "BUG: same as above",
-  }, async () => {
+  test("multi-line code containing a failing image is not edited", async () => {
     const md = `\`\`\`\nfirst\n![gone](/api/files.get?key=missing)\n\`\`\`\n`;
     const r = await harness(md, {});
     assert.ok(r.out.includes("![gone](/api/files.get?key=missing)"), r.out);
+  });
+
+  test("unclosed fence runs to the end; a longer closing fence closes; a shorter one does not", async () => {
+    const un = await harness(`\`\`\`\nopen\n${IMG}`, routes);
+    assert.ok(un.out.endsWith(IMG), "unclosed fence protects the rest");
+    const longer = splitCode(`\`\`\`\nx\n\`\`\`\`\nafter`);
+    assert.deepEqual(longer.map((p) => p.code), [true, false]);
+    const shorter = splitCode(`\`\`\`\`\nx\n\`\`\`\nstill code\n\`\`\`\`\nafter`);
+    assert.equal(shorter[0].text.includes("still code"), true);
   });
 
   test("splitCode: parts always rejoin to the original text", () => {

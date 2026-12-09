@@ -161,17 +161,43 @@ describe("stable URLs: /d/<urlId>/ and renamed pages", () => {
     }
   });
 
-  test("BUG: a failed lookup of the previous paths.json must not wipe the redirect history", {
-    todo: "BUG: build.mjs main(): fetchPrevious() state 'unknown' (5xx/timeout) is treated like 'none', so paths.json is rewritten with no aliases and old URLs 404 from the next deploy",
-  }, async () => {
-    const kept = { version: 1, docs: { PrOjLifeCy: { path: "/how-we-deliver/project-lifecycle/", aliases: ["/old-lifecycle/"] } } };
+  test("a failed lookup of the previous paths.json: exit 0, deploy=false, no paths.json in dist, history not wiped", async () => {
     const b = await build({ previous: { paths: "error" } });
     try {
-      // Either the build refuses to continue, or the alias history survives. Silently dropping it is the bug.
-      const failed = b.r.build.code !== 0;
-      assert.ok(failed || b.paths.docs.PrOjLifeCy.aliases.length > 0, `aliases lost; had ${JSON.stringify(kept.docs.PrOjLifeCy.aliases)}`);
+      assert.equal(b.r.build.code, 0, b.r.build.stderr);
+      assert.match(b.output, /^deploy=false$/m);
+      assert.equal(await exists(path.join(b.dist, "paths.json")), false);
+      assert.match(b.r.build.stderr, /paths\.json unreadable/);
     } finally {
       await b.cleanup();
+    }
+  });
+
+  test("the same failure on a forced run (push or manual) throws instead of publishing without history", async () => {
+    const b = await build({ previous: { paths: "error" }, env: { FORCE_DEPLOY: "1" } });
+    try {
+      assert.notEqual(b.r.build.code, 0);
+      assert.match(b.r.build.stderr, /Could not read the live paths\.json/);
+    } finally {
+      await b.cleanup();
+    }
+  });
+
+  test("an unreadable previous build-info.json: no deploy unless forced; a 404 (first deploy) still deploys", async () => {
+    const plain = await build({ previous: { buildInfo: "error" } });
+    const forced = await build({ previous: { buildInfo: "error" }, env: { FORCE_DEPLOY: "1" } });
+    const first = await build({ previous: {} });
+    try {
+      assert.equal(plain.r.build.code, 0, plain.r.build.stderr);
+      assert.match(plain.output, /^deploy=false$/m);
+      assert.match(plain.r.build.stdout, /previous site unreadable/);
+      assert.equal(forced.r.build.code, 0, forced.r.build.stderr);
+      assert.match(forced.output, /^deploy=true$/m);
+      assert.match(first.output, /^deploy=true$/m);
+    } finally {
+      await plain.cleanup();
+      await forced.cleanup();
+      await first.cleanup();
     }
   });
 });
