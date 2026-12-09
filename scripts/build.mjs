@@ -81,9 +81,13 @@ export function checkShrink({ prevPages, pages, allow }) {
 
 // Dropping a whole share (withdrawn in Outline, or removed from config) needs
 // the same deliberate override as a large drop in pages.
-export function checkShares({ prevShares, currentIds, allow }) {
+// Shares that Outline reports as withdrawn are exempt: removal must be fast.
+// Only a share that vanished from the config needs the override.
+export function checkShares({ prevShares, currentIds, withdrawnIds = [], allow }) {
   if (!Array.isArray(prevShares)) return;
-  const lost = prevShares.map((x) => x?.id).filter((id) => typeof id === "string" && !currentIds.includes(id));
+  const lost = prevShares
+    .map((x) => x?.id)
+    .filter((id) => typeof id === "string" && !currentIds.includes(id) && !withdrawnIds.includes(id));
   if (!lost.length) return;
   const msg = `Share(s) no longer published: ${lost.join(", ")}.`;
   if (!allow) throw new Error(`${msg} Not deploying. Re-run with ALLOW_SHRINK=1 (workflow input allow_shrink) if this is intended.`);
@@ -234,11 +238,13 @@ async function main() {
     setOutput("withdrawn", "true");
     // Fail the run only on the change to withdrawn, not every hour after.
     setOutput("alert", prev?.withdrawn ? "false" : "true");
+    setOutput("withdrawn_shares", (content.shares ?? []).map((x) => x.id).join(", "));
     setOutput("pages", "0");
     console.log("Built holding site (content withdrawn).");
     return;
   }
 
+  const withdrawnIds = (content.withdrawnShares ?? []).map((x) => x.id);
   const tree = buildTree(content);
   const pageCount = tree.docs.length; // documents only; section pages are not counted
   if (pageCount < config.minPages) {
@@ -246,8 +252,12 @@ async function main() {
   }
   if (prev && !prev.withdrawn) {
     const allow = process.env.ALLOW_SHRINK === "1";
-    checkShrink({ prevPages: Number(prev.pages), pages: pageCount, allow });
-    checkShares({ prevShares: prev.shares, currentIds: content.sections.map((x) => x.id), allow });
+    // Compare against the previous count minus the pages of withdrawn shares.
+    const prevShares = Array.isArray(prev.shares) ? prev.shares : [];
+    const withdrawnPrev = prevShares.filter((x) => withdrawnIds.includes(x?.id));
+    const prevPages = Number(prev.pages) - withdrawnPrev.reduce((sum, x) => sum + (Number(x.pages) || 0), 0);
+    checkShrink({ prevPages, pages: pageCount, allow });
+    checkShares({ prevShares: prev.shares, currentIds: content.sections.map((x) => x.id), withdrawnIds, allow });
   }
   const prevPathsRes = await fetchPrevious("paths.json");
   const pathDocs = computePaths(tree, prevPathsRes.state === "ok" ? prevPathsRes.json : null);
@@ -414,7 +424,12 @@ async function main() {
   await finish();
   setOutput("deploy", decision.deploy ? "true" : "false");
   setOutput("withdrawn", "false");
-  setOutput("alert", "false");
+  // Alert on the change to withdrawn: a share the live site still carries (or
+  // when the live site cannot be compared).
+  const prevIds = Array.isArray(prev?.shares) ? prev.shares.map((x) => x?.id) : null;
+  const newlyWithdrawn = withdrawnIds.filter((id) => !prevIds || prevIds.includes(id));
+  setOutput("alert", newlyWithdrawn.length ? "true" : "false");
+  setOutput("withdrawn_shares", newlyWithdrawn.join(", "));
   setOutput("pages", pageCount);
   setOutput("content_hash", hash);
   summary(`### Build\n${pageCount} pages in ${tree.roots.length} sections, ${redirects} redirects. Deploy: **${decision.deploy}** (${decision.reason}).`);

@@ -35,6 +35,7 @@ jobs:
       deploy: ${{ steps.build.outputs.deploy }}
       withdrawn: ${{ steps.build.outputs.withdrawn }}
       alert: ${{ steps.build.outputs.alert }}
+      withdrawn_shares: ${{ steps.build.outputs.withdrawn_shares }}
     steps:
       # (annotated tags: follow object.url to get the commit). Dependabot then keeps them current.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -92,7 +93,8 @@ jobs:
     permissions: {}
     steps:
       - run: |
-          echo "::error::The Outline share was revoked or is gone. The holding site has been deployed (deploy result: ${DEPLOY_RESULT}). Re-share the collection in Outline to restore the playbook."
+          echo "::error::Outline share(s) revoked or gone: ${SHARES:-unknown}. Their pages have been removed from the site (deploy result: ${DEPLOY_RESULT}). Re-share in Outline to restore them."
           exit 1
         env:
           DEPLOY_RESULT: ${{ needs.deploy.result }}
+          SHARES: ${{ needs.build.outputs.withdrawn_shares }}

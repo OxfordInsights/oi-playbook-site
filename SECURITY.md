@@ -35,9 +35,9 @@ At least two people must be able to act on an alert. A daily staleness check fai
 
 ## Taking the site down
 
-1. **Normal:** in Outline, unshare the collections (or delete the share links). If every share is gone, within the hour the site is replaced by a holding page, with no content, media or search index. The workflow run then fails on purpose, so that an email goes out. Re-sharing restores the site at the next run. If a share link is recreated, it has a new ID: update `shares` in `site.config.json`.
+1. **Normal:** in Outline, unshare the collection (or delete its share link). Within the hour its section is gone; if every share is gone, the site is replaced by a holding page, with no content, media or search index. The workflow run then fails on purpose, so that an email goes out. Re-sharing restores the site at the next run. If a share link is recreated, it has a new ID: update `shares` in `site.config.json`.
 
-   **One collection only:** unsharing a single collection does not take it down automatically. The build refuses to drop a share without `ALLOW_SHRINK`, so the old page stays live and the run fails, which sends an email. A person must then run the Deploy workflow by hand with `allow_shrink` ticked. For anything urgent, use the emergency route below.
+   **One collection only:** unsharing a single collection removes its section within the hour. The other sections stay. The run then fails on purpose, naming the share, so that an email goes out. A share that is merely deleted from `site.config.json` is a config change, not a takedown: it needs the Deploy workflow run by hand with `allow_shrink` ticked.
 2. **Emergency:** in the GitHub repository, go to Settings, Pages, and unpublish the site (or disable Pages). This is immediate for the origin; allow for CDN caching of a few minutes. Then unshare in Outline so the next hourly run does not republish.
 
 ## Routines
