@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  pull_request: # not pull_request_target: PR code never runs with write access
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      # TODO: pin to full commit SHAs (see deploy.yml).
+      - uses: actions/checkout@TODO-PIN-SHA # v5 (confirm latest major)
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@TODO-PIN-SHA # v5 (confirm latest major)
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts
+      - run: npm audit signatures
+      # The suite fetches and builds against a mock Outline server (test/mock-outline.mjs).
+      - run: npm test

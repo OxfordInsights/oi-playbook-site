@@ -1,0 +1,37 @@
+name: Staleness check
+
+# GitHub disables scheduled workflows after 60 days without repo activity.
+# This daily check fails (and so sends an email) if the live site has not
+# been rebuilt for 26 hours.
+
+on:
+  schedule:
+    - cron: "43 7 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      # TODO: pin to a full commit SHA (see deploy.yml).
+      - uses: actions/checkout@TODO-PIN-SHA # v5 (confirm latest major)
+        with:
+          persist-credentials: false
+      - name: Check build-info.json age
+        run: |
+          node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            const cfg = JSON.parse(readFileSync("site.config.json", "utf8"));
+            const url = `${cfg.siteUrl.replace(/\/$/, "")}/build-info.json?t=${Date.now()}`;
+            const res = await fetch(url, { signal: AbortSignal.timeout(20000) });
+            if (!res.ok) { console.error(`::error::${url} returned HTTP ${res.status}`); process.exit(1); }
+            const info = await res.json();
+            const ageHours = (Date.now() - Date.parse(info.builtAt)) / 3600000;
+            console.log(`Last build ${info.builtAt} (${ageHours.toFixed(1)} h ago), ${info.pages} pages, withdrawn=${info.withdrawn}`);
+            if (!(ageHours <= 26)) { console.error(`::error::The live site was last built ${ageHours.toFixed(1)} hours ago. The hourly schedule may have been disabled.`); process.exit(1); }
+          '
