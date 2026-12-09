@@ -2,6 +2,9 @@ name: CI
 
 on:
   pull_request: # not pull_request_target: PR code never runs with write access
+  push:
+    branches: [main]
+  workflow_dispatch:
 
 permissions: {}
 
