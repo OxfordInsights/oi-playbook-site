@@ -58,29 +58,52 @@ describe("urlIdFromUrl", () => {
 });
 
 describe("buildTree", () => {
-  const doc = (id, title, parentId = null, urlId = id.padEnd(10, "x")) => ({ id, title, parentId, urlId, text: "" });
-  test("nests, assigns unique paths, reserves site paths, resolves urlIds", () => {
-    const content = {
-      order: ["a", "b", "c", "d", "e", "f"],
-      documents: [doc("a", "Search"), doc("b", "Media"), doc("c", "Child", "a"), doc("d", "Same"), doc("e", "Same"), doc("f", "Same")],
-    };
-    const t = buildTree(content);
-    assert.deepEqual(t.flat.map((d) => d.path), ["/search-2/", "/search-2/child/", "/media-2/", "/same/", "/same-2/", "/same-3/"]);
-    assert.equal(t.byUrlId.get("axxxxxxxxx").path, "/search-2/");
-    assert.equal(t.flat[1].parent.id, "a");
+  const doc = (id, title, parentId = null, shareId = "s", urlId = id.padEnd(10, "x")) => ({ id, title, parentId, shareId, urlId, text: "" });
+  const content = (documents, sections = [{ id: "s", name: "Sec" }]) => ({ sections, order: documents.map((d) => d.id), documents });
+
+  test("each share is a top-level section; documents nest under it with unique paths and reserved names avoided", () => {
+    const t = buildTree(content([doc("a", "Search"), doc("b", "Media"), doc("c", "Child", "a"), doc("d", "Same"), doc("e", "Same"), doc("f", "Same")]));
+    assert.deepEqual(t.roots.map((r) => r.path), ["/sec/"]);
+    assert.deepEqual(t.flat.map((d) => d.path), ["/sec/", "/sec/search-2/", "/sec/search-2/child/", "/sec/media-2/", "/sec/same/", "/sec/same-2/", "/sec/same-3/"]);
+    assert.equal(t.docs.length, 6);
+    assert.equal(t.byUrlId.get("axxxxxxxxx").path, "/sec/search-2/");
+    assert.equal(t.flat[2].parent.id, "a");
+    assert.equal(t.flat[1].parent.isSection, true);
   });
-  test("a document whose parent is missing is promoted to the top level", () => {
-    const t = buildTree({ order: ["x"], documents: [doc("x", "Orphan", "gone")] });
-    assert.equal(t.roots.length, 1);
-    assert.equal(t.flat[0].path, "/orphan/");
+  test("section names that are reserved or equal get a suffix, and slug overrides win", () => {
+    const t = buildTree(content([], [{ id: "1", name: "Search" }, { id: "2", name: "Same" }, { id: "3", name: "Same" }, { id: "4", name: "Anything", slug: "custom" }, { id: "5", name: "D" }]));
+    assert.deepEqual(t.roots.map((r) => r.path), ["/search-2/", "/same/", "/same-2/", "/custom/", "/d-2/"]);
+  });
+  test("documents attach to the section of their own share, in order", () => {
+    const t = buildTree(content([doc("a", "One", null, "s1"), doc("b", "Two", null, "s2"), doc("c", "Three", null, "s1")], [{ id: "s1", name: "First" }, { id: "s2", name: "Second" }]));
+    assert.deepEqual(t.flat.map((d) => d.path), ["/first/", "/first/one/", "/first/three/", "/second/", "/second/two/"]);
+    assert.equal(t.bySectionShare.get("s2").children.length, 1);
+  });
+  test("the same document title in two sections does not collide", () => {
+    const t = buildTree(content([doc("a", "Intro", null, "s1"), doc("b", "Intro", null, "s2")], [{ id: "s1", name: "First" }, { id: "s2", name: "Second" }]));
+    assert.deepEqual(t.docs.map((d) => d.path), ["/first/intro/", "/second/intro/"]);
+  });
+  test("sections are not documents: not in docs or byUrlId; collection urlIds are indexed", () => {
+    const t = buildTree(content([doc("a", "A")], [{ id: "s", name: "Sec", urlId: "CoLLecT1on" }]));
+    assert.equal(t.docs.length, 1);
+    assert.equal(t.byCollectionUrlId.get("CoLLecT1on").path, "/sec/");
+    assert.equal(t.byUrlId.size, 1);
+  });
+  test("a document whose parent is missing goes to the top of its section", () => {
+    const t = buildTree(content([doc("x", "Orphan", "gone")]));
+    assert.equal(t.docs[0].path, "/sec/orphan/");
+  });
+  test("a document with no matching section is left out", () => {
+    const t = buildTree(content([doc("x", "Lost", null, "nope")]));
+    assert.equal(t.docs.length, 0);
   });
   test("ids in order but absent from documents are skipped", () => {
-    const t = buildTree({ order: ["x", "y"], documents: [doc("x", "Only")] });
-    assert.equal(t.flat.length, 1);
+    const t = buildTree({ sections: [{ id: "s", name: "Sec" }], order: ["x", "y"], documents: [doc("x", "Only")] });
+    assert.equal(t.docs.length, 1);
   });
   test("a title that slugifies to an existing slug-n gets a fresh suffix", () => {
-    const t = buildTree({ order: ["a", "b", "c"], documents: [doc("a", "Same"), doc("b", "Same"), doc("c", "Same 2")] });
-    assert.equal(new Set(t.flat.map((d) => d.path)).size, 3);
+    const t = buildTree(content([doc("a", "Same"), doc("b", "Same"), doc("c", "Same 2")]));
+    assert.equal(new Set(t.docs.map((d) => d.path)).size, 3);
   });
 });
 

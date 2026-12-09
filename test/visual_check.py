@@ -43,7 +43,9 @@ BASE = f"http://127.0.0.1:{port}"
 
 PAGES = {
     "home": "/",
-    "content": "/how-we-deliver/project-lifecycle/",
+    "section": "/sample-playbook/",
+    "empty-section": "/tools/",
+    "content": "/sample-playbook/how-we-deliver/project-lifecycle/",
     "search": "/search/?q=project",
 }
 WIDTHS = {"desktop": 1440, "mobile": 390}
@@ -92,6 +94,10 @@ def run():
                 fonts = page.evaluate("[...document.fonts].filter(f => f.status === 'loaded').map(f => f.family + ' ' + f.weight)")
                 if not fonts:
                     failures.append(f"[{wname} {name}] no web font loaded")
+                if name == "home" and page.locator(".cards > li.card").count() != 3:
+                    failures.append(f"[{wname} home] expected 3 section cards, found {page.locator('.cards > li.card').count()}")
+                if name == "empty-section" and "being written" not in page.inner_text("main"):
+                    failures.append(f"[{wname} empty-section] placeholder text missing")
                 if name == "content":
                     imgs = page.evaluate("[...document.images].map(i => [i.src, i.complete, i.naturalWidth])")
                     for src, complete, nw in imgs:
@@ -119,7 +125,7 @@ def run():
                 if status >= 400:
                     warnings.append(f"[{wname}] favicon missing: {icon} -> HTTP {status}")
             # search via the form on a content page
-            page.goto(BASE + "/how-we-deliver/", wait_until="networkidle")
+            page.goto(BASE + "/sample-playbook/how-we-deliver/", wait_until="networkidle")
             if width <= 900:
                 btn = page.locator(".menu-button")
                 if not btn.is_visible():

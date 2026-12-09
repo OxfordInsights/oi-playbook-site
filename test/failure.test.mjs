@@ -46,7 +46,7 @@ describe("failure safety: fetch", () => {
   }
 
   test("placeholder share id is rejected before any request", async () => {
-    const sb = await makeSandbox();
+    const sb = await makeSandbox({ config: { shares: [{ id: "REPLACE-ME" }] } });
     try {
       const before = mock.calls.sharesInfo.length;
       const f = await node(sb, "fetch.mjs", { OUTLINE_BASE_URL: mock.origin, OUTLINE_ALLOW_HTTP: "1" });
@@ -91,7 +91,7 @@ describe("takedown: share revoked", () => {
         await writeFile(path.join(sb.dist, "secret-page.html"), "OLD CONTENT");
         const r = await fetchAndBuild(sb, mock, id);
         assert.equal(r.fetch.code, 0, r.fetch.stderr);
-        assert.match(r.fetch.stderr, /no longer available/);
+        assert.match(r.fetch.stderr, /Every Outline share is withdrawn/);
         const cached = JSON.parse(await read(sb.cache, "content.json"));
         assert.equal(cached.withdrawn, true);
         assert.equal(cached.documents, undefined);

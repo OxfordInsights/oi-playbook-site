@@ -47,8 +47,8 @@ describe("stable URLs: /d/<urlId>/ and renamed pages", () => {
       assert.equal(b.r.build.code, 0, b.r.build.stderr);
       assert.ok(b.mock.calls.previous.includes("/prev/build-info.json"));
       assert.ok(b.mock.calls.previous.includes("/prev/paths.json"));
-      assert.equal(await redirectTarget(b.dist, "d/PrOjLifeCy"), "/how-we-deliver/project-lifecycle/");
-      assert.equal(await redirectTarget(b.dist, "d/OvErV1ewAA"), "/our-principles/working-in-the-open/overview/");
+      assert.equal(await redirectTarget(b.dist, "d/PrOjLifeCy"), "/sample-playbook/how-we-deliver/project-lifecycle/");
+      assert.equal(await redirectTarget(b.dist, "d/OvErV1ewAA"), "/sample-playbook/our-principles/working-in-the-open/overview/");
       for (const d of Object.values(b.paths.docs)) assert.deepEqual(d.aliases, []);
       assert.match(b.output, /^deploy=true$/m);
     } finally {
@@ -80,19 +80,19 @@ describe("stable URLs: /d/<urlId>/ and renamed pages", () => {
     });
     try {
       assert.equal(second.r.build.code, 0, second.r.build.stderr);
-      assert.equal(await redirectTarget(second.dist, "how-we-deliver/project-lifecycle"), "/how-we-deliver/delivery-stages/");
+      assert.equal(await redirectTarget(second.dist, "sample-playbook/how-we-deliver/project-lifecycle"), "/sample-playbook/how-we-deliver/delivery-stages/");
       assert.equal(
-        await redirectTarget(second.dist, "how-we-deliver/project-lifecycle/kick-off-checklist"),
-        "/how-we-deliver/delivery-stages/kick-off-checklist/"
+        await redirectTarget(second.dist, "sample-playbook/how-we-deliver/project-lifecycle/kick-off-checklist"),
+        "/sample-playbook/how-we-deliver/delivery-stages/kick-off-checklist/"
       );
-      assert.equal(await redirectTarget(second.dist, "d/PrOjLifeCy"), "/how-we-deliver/delivery-stages/");
-      assert.match(await read(second.dist, "how-we-deliver/delivery-stages/index.html"), /<h1>Delivery stages<\/h1>/);
-      assert.deepEqual(second.paths.docs.PrOjLifeCy.aliases, ["/how-we-deliver/project-lifecycle/"]);
-      assert.match(await read(second.dist, "how-we-deliver/project-lifecycle/index.html"), /<title>Redirecting<\/title>/);
+      assert.equal(await redirectTarget(second.dist, "d/PrOjLifeCy"), "/sample-playbook/how-we-deliver/delivery-stages/");
+      assert.match(await read(second.dist, "sample-playbook/how-we-deliver/delivery-stages/index.html"), /<h1>Delivery stages<\/h1>/);
+      assert.deepEqual(second.paths.docs.PrOjLifeCy.aliases, ["/sample-playbook/how-we-deliver/project-lifecycle/"]);
+      assert.match(await read(second.dist, "sample-playbook/how-we-deliver/project-lifecycle/index.html"), /<title>Redirecting<\/title>/);
       // redirects never appear in the search index
       const idx = JSON.parse(await read(second.dist, "assets/search-index.json"));
-      assert.equal(idx.length, 10);
-      assert.ok(!idx.some((e) => e.u === "/how-we-deliver/project-lifecycle/"));
+      assert.equal(idx.length, 11);
+      assert.ok(!idx.some((e) => e.u === "/sample-playbook/how-we-deliver/project-lifecycle/"));
       // chained rename below
       globalThis.__second = second.paths;
     } finally {
@@ -107,21 +107,21 @@ describe("stable URLs: /d/<urlId>/ and renamed pages", () => {
     });
     try {
       assert.equal(third.r.build.code, 0, third.r.build.stderr);
-      assert.deepEqual(third.paths.docs.PrOjLifeCy.aliases.sort(), ["/how-we-deliver/delivery-stages/", "/how-we-deliver/project-lifecycle/"]);
-      assert.equal(await redirectTarget(third.dist, "how-we-deliver/project-lifecycle"), "/how-we-deliver/stages-of-delivery/");
-      assert.equal(await redirectTarget(third.dist, "how-we-deliver/delivery-stages"), "/how-we-deliver/stages-of-delivery/");
+      assert.deepEqual(third.paths.docs.PrOjLifeCy.aliases.sort(), ["/sample-playbook/how-we-deliver/delivery-stages/", "/sample-playbook/how-we-deliver/project-lifecycle/"]);
+      assert.equal(await redirectTarget(third.dist, "sample-playbook/how-we-deliver/project-lifecycle"), "/sample-playbook/how-we-deliver/stages-of-delivery/");
+      assert.equal(await redirectTarget(third.dist, "sample-playbook/how-we-deliver/delivery-stages"), "/sample-playbook/how-we-deliver/stages-of-delivery/");
     } finally {
       await third.cleanup();
     }
   });
 
   test("an alias never overwrites a real page that now lives at that path", async () => {
-    const prevPaths = { version: 1, docs: { PrOjLifeCy: { path: "/glossary/", aliases: [] } } }; // glossary used to be here
+    const prevPaths = { version: 1, docs: { PrOjLifeCy: { path: "/sample-playbook/glossary/", aliases: [] } } }; // glossary used to be here
     const b = await build({ previous: { paths: prevPaths } });
     try {
       assert.equal(b.r.build.code, 0);
-      assert.match(await read(b.dist, "glossary/index.html"), /<h1>Glossary<\/h1>/);
-      assert.ok(!b.paths.docs.PrOjLifeCy.aliases.includes("/glossary/"));
+      assert.match(await read(b.dist, "sample-playbook/glossary/index.html"), /<h1>Glossary<\/h1>/);
+      assert.ok(!b.paths.docs.PrOjLifeCy.aliases.includes("/sample-playbook/glossary/"));
     } finally {
       await b.cleanup();
     }

@@ -131,7 +131,7 @@ describe("security: build output for hostile content", () => {
   });
 
   test("raw HTML from content is shown as text: angle brackets are escaped", async () => {
-    const html = await read(sb.dist, "title-img-src-x-onerror-alert-1-and-quotes/index.html");
+    const html = await read(sb.dist, "hostile-script-alert-collection-script-sample/title-img-src-x-onerror-alert-1-and-quotes/index.html");
     assert.match(html, /&lt;script&gt;alert\(&#39;x&#39;\)|&lt;script&gt;alert\(‘x’\)&lt;\/script&gt;/);
     assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);
     assert.doesNotMatch(html, /<img[^>]*onerror/i);
@@ -139,10 +139,10 @@ describe("security: build output for hostile content", () => {
   });
 
   test("HTML in titles and headings is escaped in <title>, h1, nav, breadcrumbs, TOC, pager and child list", async () => {
-    const child = await read(sb.dist, "title-img-src-x-onerror-alert-1-and-quotes/script-alert-t2-script/index.html");
+    const child = await read(sb.dist, "hostile-script-alert-collection-script-sample/title-img-src-x-onerror-alert-1-and-quotes/script-alert-t2-script/index.html");
     assert.match(child, /<title>&quot;&gt;&lt;script&gt;alert\(&#39;t2&#39;\)&lt;\/script&gt; – /);
     assert.match(child, /<h1>&quot;&gt;&lt;script&gt;/);
-    assert.match(child, /<li><a href="\/title-img-src-x-onerror-alert-1-and-quotes\/">Title &lt;img src=x onerror=alert\(1\)&gt; &amp; &quot;quotes&quot;<\/a><\/li>/);
+    assert.match(child, /<li><a href="\/hostile-script-alert-collection-script-sample\/title-img-src-x-onerror-alert-1-and-quotes\/">Title &lt;img src=x onerror=alert\(1\)&gt; &amp; &quot;quotes&quot;<\/a><\/li>/);
     assert.match(child, /class="pager-prev"[^>]*><span>Previous<\/span>Title &lt;img/);
     for (const f of htmlFiles) {
       const html = await read(sb.dist, f);
@@ -151,14 +151,14 @@ describe("security: build output for hostile content", () => {
   });
 
   test('heading text containing "><script> is escaped in text, id and TOC; ids are safe slugs', async () => {
-    const html = await read(sb.dist, "title-img-src-x-onerror-alert-1-and-quotes/index.html");
+    const html = await read(sb.dist, "hostile-script-alert-collection-script-sample/title-img-src-x-onerror-alert-1-and-quotes/index.html");
     for (const m of html.matchAll(/\bid="([^"]*)"/g)) assert.match(m[1], /^[a-z0-9-]+$/);
     for (const m of html.matchAll(/href="#([^"]*)"/g)) if (m[1] !== "main") assert.match(m[1], /^h-[a-z0-9-]+$/);
     assert.match(html, /<h2 id="h-heading-script-alert-1-script">Heading &quot;&gt;&lt;script&gt;alert\(1\)&lt;\/script&gt;<\/h2>/);
   });
 
   test("markdown link titles and URLs with quotes cannot break out of the attribute", async () => {
-    const html = await read(sb.dist, "title-img-src-x-onerror-alert-1-and-quotes/index.html");
+    const html = await read(sb.dist, "hostile-script-alert-collection-script-sample/title-img-src-x-onerror-alert-1-and-quotes/index.html");
     assert.match(html, /title="x&quot; onmouseover=&quot;alert\(1\)"/);
     assert.match(html, /href="https:\/\/example\.org\/%22onmouseover=%22alert\(1\)"/);
     for (const f of htmlFiles) {
@@ -167,7 +167,7 @@ describe("security: build output for hostile content", () => {
   });
 
   test("dangerous-scheme links and images are not rendered as links or images", async () => {
-    const html = await read(sb.dist, "title-img-src-x-onerror-alert-1-and-quotes/index.html");
+    const html = await read(sb.dist, "hostile-script-alert-collection-script-sample/title-img-src-x-onerror-alert-1-and-quotes/index.html");
     assert.doesNotMatch(html, /href="\s*(javascript|vbscript|data|file|ftp):/i);
     assert.doesNotMatch(html, /<img/); // hostile images (js:, data:, remote) are all dropped
     assert.doesNotMatch(html, /href="\/\/evil/);
@@ -175,23 +175,26 @@ describe("security: build output for hostile content", () => {
   });
 
   test("mentions render as text spans, never links, even with hostile names or ids", async () => {
-    const html = await read(sb.dist, "title-img-src-x-onerror-alert-1-and-quotes/index.html");
+    const html = await read(sb.dist, "hostile-script-alert-collection-script-sample/title-img-src-x-onerror-alert-1-and-quotes/index.html");
     assert.match(html, /<span class="mention">Mallory &lt;script&gt;/);
     assert.match(html, /<span class="mention">Evil<\/span>/);
     assert.doesNotMatch(html, /mention:/);
   });
 
   test("unpublished-link target with quote injection cannot add attributes", async () => {
-    const html = await read(sb.dist, "title-img-src-x-onerror-alert-1-and-quotes/script-alert-t2-script/index.html");
+    const html = await read(sb.dist, "hostile-script-alert-collection-script-sample/title-img-src-x-onerror-alert-1-and-quotes/script-alert-t2-script/index.html");
     assert.match(html, /<span class="unpublished-link" title="This page is not published">unpublished<\/span>/);
     assert.doesNotMatch(html, /NotPublish1|onmouseover/);
   });
 
   test("collection description (home page) is sanitised", async () => {
-    const html = await read(sb.dist, "index.html");
-    assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)|<img|href="javascript:/i);
-    assert.match(html, /<h1>Hostile &lt;script&gt;/);
-    assert.match(html, /<title>Oxford Insights Playbook<\/title>/);
+    const home = await read(sb.dist, "index.html");
+    assert.match(home, /<title>Oxford Insights Playbook<\/title>/);
+    assert.match(home, /<li class="card"><h2><a href="\/hostile-script-alert-collection-script-sample\/">Hostile &lt;script&gt;alert\(&#39;collection&#39;\)&lt;\/script&gt; sample<\/a>/);
+    for (const html of [home, await read(sb.dist, "hostile-script-alert-collection-script-sample/index.html")]) {
+      assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)|<img|href="javascript:/i);
+    }
+    assert.match(await read(sb.dist, "hostile-script-alert-collection-script-sample/index.html"), /<h1>Hostile &lt;script&gt;/);
   });
 
   test("meta description is escaped and cannot close its attribute", async () => {
@@ -234,7 +237,7 @@ describe("security: build output for hostile content", () => {
 
   test("search-index.json is valid JSON of strings; search.js builds results with textContent only", async () => {
     const idx = JSON.parse(await read(sb.dist, "assets/search-index.json"));
-    assert.equal(idx.length, 3);
+    assert.equal(idx.length, 4); // 3 documents and the section page
     for (const e of idx) {
       for (const k of ["t", "u", "s", "h", "x"]) assert.equal(typeof e[k], "string");
       assert.match(e.u, /^\/[a-z0-9\/-]*$/); // urls are slugs only

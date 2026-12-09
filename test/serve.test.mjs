@@ -89,8 +89,8 @@ describe("serve.mjs over HTTP", () => {
     assert.equal(home.status, 200);
     assert.match(home.headers, /content-type: text\/html; charset=utf-8/i);
     assert.match(home.headers, /x-content-type-options: nosniff/i);
-    assert.match((await rawGet("/how-we-deliver/")).body, /<h1>How we deliver<\/h1>/);
-    assert.match((await rawGet("/how-we-deliver")).body, /<h1>How we deliver<\/h1>/);
+    assert.match((await rawGet("/sample-playbook/how-we-deliver/")).body, /<h1>How we deliver<\/h1>/);
+    assert.match((await rawGet("/sample-playbook/how-we-deliver")).body, /<h1>How we deliver<\/h1>/);
     assert.match((await rawGet("/assets/site.css")).headers, /text\/css/i);
     assert.match((await rawGet("/assets/search-index.json")).headers, /application\/json/i);
     assert.match((await rawGet("/d/PrOjLifeCy/")).body, /Redirecting/);
