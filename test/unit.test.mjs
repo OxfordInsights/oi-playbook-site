@@ -25,9 +25,7 @@ describe("slugify", () => {
   for (const [input, expected] of cases) test(JSON.stringify(input), () => assert.equal(slugify(input), expected));
 
   test("is at most 80 chars", () => assert.ok(slugify("word ".repeat(40)).length <= 80));
-  test("never has a leading or trailing hyphen, even when truncation lands on a separator", {
-    todo: "BUG: scripts/lib/markdown.mjs slugify() slices to 80 after trimming hyphens, so it can end in '-'",
-  }, () => {
+  test("never has a leading or trailing hyphen, even when truncation lands on a separator", () => {
     const s = slugify("a".repeat(79) + " b");
     assert.doesNotMatch(s, /(^-|-$)/);
   });
@@ -129,10 +127,8 @@ describe("renderer: highlights", () => {
   test("not applied in indented code", () => assert.doesNotMatch(render("    ==x==\n").html, /<mark>/));
   test("works next to formatting", () => assert.match(render("==plain== and **bold**").html, /<mark>plain<\/mark> and <strong>bold<\/strong>/));
   test("a lone == is left alone", () => assert.doesNotMatch(render("a ==").html, /<mark>/));
-  test("comparison operators in prose are not highlights", {
-    todo: "BUG: scripts/lib/markdown.mjs highlight regex allows whitespace next to the ==, so 'if a == b and c == d' becomes <mark> b and c </mark>",
-  }, () => assert.doesNotMatch(render("Use a == b and c == d in the filter.").html, /<mark>/));
-  test("not applied inside link href or title", { todo: "BUG: scripts/lib/markdown.mjs render() applies ==..== to the whole HTML string, including attribute values" }, () => {
+  test("comparison operators in prose are not highlights", () => assert.doesNotMatch(render("Use a == b and c == d in the filter.").html, /<mark>/));
+  test("not applied inside link href or title", () => {
     const { html } = render('[a](https://example.org/?x==abc==) and [b](https://example.org/ "t ==hi== there")');
     assert.doesNotMatch(html, /<a [^>]*<mark>/);
     assert.match(html, /href="https:\/\/example\.org\/\?x==abc=="/);
@@ -175,26 +171,25 @@ describe("renderer: links", () => {
 describe("renderer: headings", () => {
   test("ids are slugs, duplicates numbered, h2 and h3 collected", () => {
     const { html, headings } = render("## A b\n\n## A b\n\n### C\n\n#### D");
-    assert.match(html, /<h2 id="a-b">A b<\/h2>/);
-    assert.match(html, /<h2 id="a-b-1">A b<\/h2>/);
-    assert.deepEqual(headings.map((h) => [h.level, h.id]), [[2, "a-b"], [2, "a-b-1"], [3, "c"]]);
+    assert.match(html, /<h2 id="h-a-b">A b<\/h2>/);
+    assert.match(html, /<h2 id="h-a-b-1">A b<\/h2>/);
+    assert.deepEqual(headings.map((h) => [h.level, h.id]), [[2, "h-a-b"], [2, "h-a-b-1"], [3, "h-c"]]);
   });
   test("heading text from inline code and emphasis", () => {
     const { headings } = render("## The `code` and *emph*");
     assert.equal(headings[0].text, "The code and emph");
   });
-  test("heading ids cannot clash with ids the page template uses", {
-    todo: "BUG: heading ids are not namespaced, so a heading called 'Main', 'Q' or 'Toc heading' duplicates #main, #q, #toc-heading",
-  }, () => {
+  test("heading ids are prefixed h- (as Outline does), so they cannot clash with template ids", () => {
     const reserved = ["main", "q", "toc-heading", "child-pages-heading", "site-nav", "search-status", "search-results"];
-    const { headings } = render(reserved.map((r) => `## ${r}`).join("\n\n"));
-    for (const h of headings) assert.ok(!reserved.includes(h.id), h.id);
+    const { html, headings } = render(reserved.map((r) => `## ${r}`).join("\n\n"));
+    for (const h of headings) assert.match(h.id, /^h-/);
+    assert.doesNotMatch(html, /id="(main|q|toc-heading|site-nav)"/);
   });
-  test("heading id suffixes cannot clash with a literal heading of the same slug", {
-    todo: "BUG: scripts/lib/markdown.mjs heading-ids: headings 'a', 'a', 'a 1' give ids a, a-1, a-1 (duplicate id)",
-  }, () => {
+  test("heading id suffixes cannot clash with a literal heading of the same slug", () => {
     const ids = render("## a\n\n## a\n\n## a 1").headings.map((h) => h.id);
     assert.equal(new Set(ids).size, ids.length, ids.join(","));
+    // Outline numbers repeats h-a, h-a-1, h-a-1-1
+    assert.deepEqual(render("## a\n\n## a\n\n## a\n").headings.map((h) => h.id), ["h-a", "h-a-1", "h-a-1-1"]);
   });
 });
 
@@ -217,7 +212,87 @@ describe("escapeHtml / htmlToText", () => {
   test("escapes all five characters", () => assert.equal(escapeHtml(`<a href="x">&'`), "&lt;a href=&quot;x&quot;&gt;&amp;&#39;"));
   test("handles null", () => assert.equal(escapeHtml(null), ""));
   test("htmlToText strips tags and decodes entities", () => assert.equal(htmlToText("<p>a &amp; b</p><script>x</script><p>c&nbsp;d</p>"), "a & b c d"));
-  test("htmlToText does not double-decode", { todo: "BUG: scripts/lib/markdown.mjs htmlToText() decodes &amp; first, so '&amp;lt;' becomes '<'" }, () => {
+  test("htmlToText does not double-decode", () => {
     assert.equal(htmlToText("<p>&amp;lt;b&amp;gt;</p>"), "&lt;b&gt;");
+  });
+});
+
+describe("renderer: tables, relative links, media names", () => {
+  test("column alignment becomes a class, never a style attribute", () => {
+    const { html } = render("| L | C | R | N |\n|:--|:-:|--:|---|\n| a | b | c | d |");
+    assert.doesNotMatch(html, /style=/);
+    assert.match(html, /<th class="align-left">L<\/th>/);
+    assert.match(html, /<th class="align-center">C<\/th>/);
+    assert.match(html, /<td class="align-right">c<\/td>/);
+    assert.match(html, /<td>d<\/td>/);
+  });
+  test("alignment classes have CSS", { todo: "BUG: src/assets/site.css defines no .align-left/.align-center/.align-right, so table alignment is lost" }, async () => {
+    const { readFile } = await import("node:fs/promises");
+    const css = await readFile(new URL("../src/assets/site.css", import.meta.url), "utf8");
+    for (const c of ["align-left", "align-center", "align-right"]) assert.match(css, new RegExp(`\\.${c}`), `site.css has no .${c}`);
+  });
+  test("<br> in a table cell is a line break; other tags stay escaped", () => {
+    const { html } = render("| a | b |\n|---|---|\n| one<br>two<BR/>three | x<script>1</script><br >y |");
+    assert.match(html, /<td>one<br>\s*two<br>\s*three<\/td>/);
+    assert.doesNotMatch(html, /<script/);
+    assert.match(html, /&lt;script&gt;1&lt;\/script&gt;<br>\s*y/);
+    assert.doesNotMatch(render("a <br> b").html, /&lt;br/);
+    assert.match(render("a <b>x</b>").html, /&lt;b&gt;/);
+  });
+  test("./ and ../ links keep their text and lose the link", () => {
+    for (const href of ["./other", "../other", "./a/b.md", "../../x"]) {
+      const { html } = render(`[text](${href})`);
+      assert.match(html, /<span class="unpublished-link" title="This link is not available">text<\/span>/, href);
+      assert.doesNotMatch(html, /<a /);
+    }
+  });
+  test("media: links with a path, dots or odd characters are refused", () => {
+    for (const name of ["../x.png", "..%2fx.png", "a/b.png", "x.png/../../y", "a b.png", 'x".png', "<x>.png", ".png", "x", "x.verylongext", "a".repeat(65) + ".png"]) {
+      const l = render(`[f](media:${name.replace(/ /g, "%20")})`).html;
+      assert.doesNotMatch(l, /<a /, name);
+      const i = render(`![a](media:${name.replace(/ /g, "%20")})`).html;
+      assert.doesNotMatch(i, /<img/, name);
+    }
+  });
+  test("hash.ext media names are accepted", () => {
+    assert.match(render("![a](media:0123456789abcdef0123.png)").html, /<img src="\/media\/0123456789abcdef0123\.png"/);
+    assert.match(render("[a](media:0123456789abcdef0123.pdf)").html, /<a href="\/media\/0123456789abcdef0123\.pdf" download="">/);
+  });
+  test("unsafe links render as text, not as raw markdown", () => {
+    for (const href of ["javascript:alert(1)", "vbscript:x", "data:text/html,x", "file:///etc/passwd", "ftp://x.test/f"]) {
+      const { html } = render(`before [click me](${href}) after`);
+      assert.match(html, /before <span class="unpublished-link" title="This link is not available">click me<\/span> after/, href);
+    }
+  });
+  test("autolinked <javascript:...> is not a link", () => assert.doesNotMatch(render("<javascript:alert(1)>").html, /<a /));
+  test("link to another share goes to Outline; own-share doc links use resolveInternal", () => {
+    // resolveInternal is supplied by build.mjs; here only check it is called for /-paths and not for https
+    const calls = [];
+    createRenderer({ resolveInternal: (h) => (calls.push(h), "/x/"), mediaUrl: (n) => n }).render("[a](/s/other/doc/x-1234567890) [b](https://x.org)");
+    assert.deepEqual(calls, ["/s/other/doc/x-1234567890"]);
+  });
+});
+
+describe("renderer: highlight edge cases", () => {
+  test("highlight inside emphasis", () => assert.match(render("**==a==**").html, /<strong><mark>a<\/mark><\/strong>/));
+  test("a highlight inside link text does not crash the renderer", {
+    todo: "BUG: scripts/lib/markdown.mjs 'mark' rule returns true in silent mode without advancing state.pos, so markdown-it throws \"inline rule didn't increment state.pos\" for [==a==](url); one such link in Outline fails the whole build",
+  }, () => {
+    assert.match(render("[==a==](https://x.org)").html, /<a [^>]*><mark>a<\/mark><\/a>/);
+    assert.match(render("[x ==a== y](https://x.org) and ![i ==b==](media:0123456789abcdef0123.png)").html, /<mark>a<\/mark>/);
+  });
+  test("a highlight inside a link label does not throw even if not rendered", {
+    todo: "BUG: same as above",
+  }, () => assert.doesNotThrow(() => render("[==a==](https://x.org)")));
+  test("=== is not a highlight", { todo: "BUG: 'mark' rule does not check the preceding character, so ===a=== renders =<mark>a=</mark>" }, () => {
+    assert.doesNotMatch(render("===a===").html, /<mark>/);
+  });
+  test("spaces inside are not highlights", () => {
+    assert.doesNotMatch(render("== a ==").html, /<mark>/);
+    assert.doesNotMatch(render("==a ==").html, /<mark>/);
+  });
+  test("does not span paragraphs and is bounded in length", () => {
+    assert.doesNotMatch(render("==a\n\nb==").html, /<mark>/);
+    assert.doesNotMatch(render(`==${"x".repeat(600)}==`).html, /<mark>/);
   });
 });

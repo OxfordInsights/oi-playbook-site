@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdir, writeFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { startMock } from "./mock-outline.mjs";
-import { exists, fetchAndBuild, makeSandbox, node, outlineEnv, read } from "./helpers.mjs";
+import { exists, fetchAndBuild, listFiles, makeSandbox, node, outlineEnv, read } from "./helpers.mjs";
 import { shareId } from "./fixtures/playbook.mjs";
 
 let mock;
@@ -20,7 +20,6 @@ async function seedLive(sb) {
 
 describe("failure safety: fetch", () => {
   for (const [name, id, env] of [
-    ["unknown share id (404)", "no-such-share", {}],
     ["share is valid JSON without data", "nodata-share", {}],
     ["fewer documents than minPages", "tiny-share", {}],
     ["empty collection", "empty-share", {}],
@@ -83,6 +82,86 @@ describe("failure safety: fetch", () => {
   });
 });
 
+describe("takedown: share revoked", () => {
+  for (const [name, id] of [["404 (unknown share)", "no-such-share"], ["404", "status-404"], ["403", "status-403"], ["401", "status-401"]]) {
+    test(`HTTP ${name}: fetch exits 0 with a withdrawn marker, build deploys a holding site`, async () => {
+      const sb = await makeSandbox();
+      try {
+        await seedLive(sb);
+        await writeFile(path.join(sb.dist, "secret-page.html"), "OLD CONTENT");
+        const r = await fetchAndBuild(sb, mock, id);
+        assert.equal(r.fetch.code, 0, r.fetch.stderr);
+        assert.match(r.fetch.stderr, /no longer available/);
+        const cached = JSON.parse(await read(sb.cache, "content.json"));
+        assert.equal(cached.withdrawn, true);
+        assert.equal(cached.documents, undefined);
+        assert.equal(r.build.code, 0, r.build.stderr);
+        assert.match(r.build.stdout, /holding site/);
+        const files = await listFiles(sb.dist);
+        // no old content, no content pages, no media, no search index, no redirects
+        assert.equal(files.includes("secret-page.html"), false);
+        assert.deepEqual(files.filter((f) => /^(media|d|search)\//.test(f) || f.endsWith("search-index.json")), []);
+        assert.ok(files.includes("index.html") && files.includes("404.html"));
+        assert.match(await read(sb.dist, "index.html"), /The playbook is unavailable/);
+        assert.match(await read(sb.dist, "index.html"), /name="robots" content="noindex/);
+        assert.equal(await read(sb.dist, "robots.txt"), "User-agent: *\nDisallow: /\n");
+        const info = JSON.parse(await read(sb.dist, "build-info.json"));
+        assert.equal(info.withdrawn, true);
+        assert.equal(info.pages, 0);
+        assert.deepEqual(JSON.parse(await read(sb.dist, "paths.json")).docs, {});
+      } finally {
+        await sb.cleanup();
+      }
+    });
+  }
+
+  test("GITHUB_OUTPUT gets withdrawn=true and deploy=true", async () => {
+    const sb = await makeSandbox();
+    try {
+      const out = path.join(sb.dir, "gh-output.txt");
+      const env = outlineEnv(mock, "status-404", { GITHUB_OUTPUT: out });
+      assert.equal((await node(sb, "fetch.mjs", env)).code, 0);
+      assert.equal((await node(sb, "build.mjs", env)).code, 0);
+      const o = await read(out);
+      assert.match(o, /^withdrawn=true$/m);
+      assert.match(o, /^deploy=true$/m);
+      assert.match(o, /^pages=0$/m);
+    } finally {
+      await sb.cleanup();
+    }
+  });
+
+  test("a 5xx (not a revocation) is not treated as a takedown: fails and leaves dist/ alone", { timeout: 60_000 }, async () => {
+    const sb = await makeSandbox();
+    try {
+      await seedLive(sb);
+      const m = await startMock({ overrides: { "always-500": { shareId: "always-500", forceStatus: 500, collection: { name: "x" }, docs: [] } } });
+      try {
+        const f = await node(sb, "fetch.mjs", outlineEnv(m, "always-500"));
+        assert.notEqual(f.code, 0);
+        assert.equal(await read(sb.dist, "index.html"), "LIVE SITE");
+        assert.equal(await exists(path.join(sb.cache, "content.json")), false);
+      } finally {
+        await m.close();
+      }
+    } finally {
+      await sb.cleanup();
+    }
+  });
+
+  test("a withdrawn site is replaced by real content when the share returns", async () => {
+    const sb = await makeSandbox();
+    try {
+      assert.equal((await fetchAndBuild(sb, mock, "status-404")).build.code, 0);
+      const ok = await fetchAndBuild(sb, mock, shareId);
+      assert.equal(ok.build.code, 0);
+      assert.equal(JSON.parse(await read(sb.dist, "build-info.json")).withdrawn, false);
+    } finally {
+      await sb.cleanup();
+    }
+  });
+});
+
 describe("failure safety: build", () => {
   test("build without a cache exits non-zero and leaves dist/ alone", async () => {
     const sb = await makeSandbox();
@@ -125,9 +204,7 @@ describe("failure safety: build", () => {
     }
   });
 
-  test("a build that crashes part-way leaves the previous dist/ intact", {
-    todo: "BUG: build.mjs deletes dist/ before rendering; a mid-build error (here: missing font) leaves a partial or empty dist/",
-  }, async () => {
+  test("a build that crashes part-way leaves the previous dist/ intact", async () => {
     // Sandbox whose node_modules has markdown-it but no fonts.
     const sb = await makeSandbox({ nodeModules: false });
     try {
@@ -162,19 +239,14 @@ describe("failure safety: media", () => {
     }
   });
 
-  test("plain http media is refused unless OUTLINE_ALLOW_HTTP=1", async () => {
+  test("an http outlineBaseUrl is refused unless OUTLINE_ALLOW_HTTP=1", async () => {
     const sb = await makeSandbox();
     try {
-      // Without the flag the (http) mock's images are skipped. Metadata still loads over http
-      // because the API call itself has no scheme check.
-      const env = { OUTLINE_BASE_URL: mock.origin, OUTLINE_SHARE_ID: shareId };
-      const f = await node(sb, "fetch.mjs", env);
-      assert.equal(f.code, 0, f.stderr);
-      const b = await node(sb, "build.mjs", env);
-      assert.equal(b.code, 0, b.stderr);
-      assert.equal(await exists(path.join(sb.dist, "media")), true); // dir exists (empty)
-      const { listFiles } = await import("./helpers.mjs");
-      assert.deepEqual(await listFiles(path.join(sb.dist, "media")), []);
+      await seedLive(sb);
+      const f = await node(sb, "fetch.mjs", { OUTLINE_BASE_URL: mock.origin, OUTLINE_SHARE_ID: shareId });
+      assert.notEqual(f.code, 0);
+      assert.match(f.stderr, /must be https/);
+      assert.equal(await read(sb.dist, "index.html"), "LIVE SITE");
     } finally {
       await sb.cleanup();
     }

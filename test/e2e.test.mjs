@@ -214,11 +214,15 @@ describe("end to end: playbook fixture", () => {
     assert.match(s, /id="search-results"/);
   });
 
-  test("CNAME, .nojekyll, build-info.json", async () => {
-    assert.equal(await read(sb.dist, "CNAME"), "playbook.oxfordinsights.com\n");
+  test("no CNAME (custom domain is set in Pages settings), .nojekyll, build-info.json, paths.json", async () => {
+    assert.equal(await exists(path.join(sb.dist, "CNAME")), false);
     assert.equal(await exists(path.join(sb.dist, ".nojekyll")), true);
     const info = JSON.parse(await read(sb.dist, "build-info.json"));
     assert.equal(info.pages, 10);
+    assert.equal(info.withdrawn, false);
+    assert.match(info.contentHash, /^[0-9a-f]{64}$/);
+    const paths = JSON.parse(await read(sb.dist, "paths.json"));
+    assert.equal(paths.docs.KiCkoFF1is.path, "/how-we-deliver/project-lifecycle/kick-off-checklist/");
   });
 
   test("assets and fonts copied", async () => {
@@ -242,9 +246,7 @@ describe("end to end: playbook fixture", () => {
     assert.deepEqual(missing.filter((m) => !m.endsWith("/assets/favicon.png")), []);
   });
 
-  test("anchor in a rewritten internal link points at an id that exists on the target page", {
-    todo: "BUG: Outline anchors are 'h-<slug>' but heading ids are '<slug>', so #h-before-you-start matches nothing",
-  }, async () => {
+  test("anchor in a rewritten internal link points at an id that exists on the target page", async () => {
     const life = await page("how-we-deliver/project-lifecycle");
     const frag = /kick-off-checklist\/#([^"]+)"/.exec(life)[1];
     assert.match(await page("how-we-deliver/project-lifecycle/kick-off-checklist"), new RegExp(`\\bid="${frag}"`));
@@ -264,11 +266,12 @@ describe("end to end: configuration variants", () => {
       assert.match(await read(s.dist, "robots.txt"), /Allow: \/\nSitemap: https:\/\/playbook\.example\.org\/sitemap\.xml/);
       const sm = await read(s.dist, "sitemap.xml");
       assert.match(sm, /<loc>https:\/\/playbook\.example\.org\/how-we-deliver\/<\/loc>/);
-      assert.equal((sm.match(/<loc>/g) || []).length, 11);
+      assert.equal((sm.match(/<loc>/g) || []).length, 11); // home + 10 pages, no redirect pages
+      assert.doesNotMatch(sm, /\/d\//);
       assert.doesNotMatch(await read(s.dist, "how-we-deliver/index.html"), /name="robots"/);
       assert.match(await read(s.dist, "search/index.html"), /name="robots" content="noindex/);
       assert.match(await read(s.dist, "404.html"), /name="robots" content="noindex/);
-      assert.equal(await read(s.dist, "CNAME"), "playbook.example.org\n");
+      assert.equal(await exists(path.join(s.dist, "CNAME")), false);
     } finally {
       await s.cleanup();
     }

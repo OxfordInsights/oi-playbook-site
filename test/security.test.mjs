@@ -6,12 +6,15 @@ import { startMock } from "./mock-outline.mjs";
 import { fetchAndBuild, listFiles, makeSandbox, read } from "./helpers.mjs";
 import { shareId } from "./fixtures/hostile.mjs";
 
-let mock, sb, res, htmlFiles;
+let mock, sb, res, htmlFiles, redirectFiles;
 before(async () => {
   mock = await startMock();
   sb = await makeSandbox();
   res = await fetchAndBuild(sb, mock, shareId);
-  htmlFiles = (await listFiles(sb.dist)).filter((f) => f.endsWith(".html"));
+  const all = (await listFiles(sb.dist)).filter((f) => f.endsWith(".html"));
+  htmlFiles = [];
+  redirectFiles = [];
+  for (const f of all) ((await read(sb.dist, f)).includes("<title>Redirecting</title>") ? redirectFiles : htmlFiles).push(f);
 });
 after(async () => {
   await mock.close();
@@ -150,8 +153,8 @@ describe("security: build output for hostile content", () => {
   test('heading text containing "><script> is escaped in text, id and TOC; ids are safe slugs', async () => {
     const html = await read(sb.dist, "title-img-src-x-onerror-alert-1-and-quotes/index.html");
     for (const m of html.matchAll(/\bid="([^"]*)"/g)) assert.match(m[1], /^[a-z0-9-]+$/);
-    for (const m of html.matchAll(/href="#([^"]*)"/g)) assert.match(m[1], /^[a-z0-9-]+$/);
-    assert.match(html, /<h2 id="heading-script-alert-1-script">Heading &quot;&gt;&lt;script&gt;alert\(1\)&lt;\/script&gt;<\/h2>/);
+    for (const m of html.matchAll(/href="#([^"]*)"/g)) if (m[1] !== "main") assert.match(m[1], /^h-[a-z0-9-]+$/);
+    assert.match(html, /<h2 id="h-heading-script-alert-1-script">Heading &quot;&gt;&lt;script&gt;alert\(1\)&lt;\/script&gt;<\/h2>/);
   });
 
   test("markdown link titles and URLs with quotes cannot break out of the attribute", async () => {
@@ -259,10 +262,28 @@ describe("security: build output for hostile content", () => {
   });
 });
 
+describe("security: redirect pages (/d/<urlId>/)", () => {
+  test("one per document, with a locked-down CSP, no script, no content, relative target", async () => {
+    assert.equal(redirectFiles.length, 3);
+    for (const f of redirectFiles) {
+      assert.match(f, /^d\/[A-Za-z0-9_-]+\/index\.html$/);
+      const html = await read(sb.dist, f);
+      assert.match(html, /<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'">/);
+      assert.match(html, /<meta name="robots" content="noindex, nofollow">/);
+      assert.doesNotMatch(html, /<script|<img|<iframe|<style| on\w+=/i);
+      const ts = tags(html);
+      for (const t of ts) assert.ok(["html", "head", "meta", "title", "link", "body", "p", "a"].includes(t.name), `${f}: <${t.name}>`);
+      const refresh = ts.find((t) => t.name === "meta" && t.attrs["http-equiv"] === "refresh");
+      const target = /url=(.*)$/.exec(refresh.attrs.content)[1].replace(/&amp;/g, "&");
+      assert.match(target, /^\/(?!\/)[a-z0-9\/-]*$/);
+      assert.equal(ts.find((t) => t.name === "a").attrs.href, target);
+      assert.doesNotMatch(html, /Hostile|<h1/);
+    }
+  });
+});
+
 describe("security: fetch", () => {
-  test("code samples that look like images are not downloaded or rewritten", {
-    todo: "BUG: scripts/fetch.mjs localiseMedia() rewrites/removes ![..](..) and attachment links inside fenced code",
-  }, async () => {
+  test("single-line fenced code that looks like an image is not rewritten", async () => {
     const cached = JSON.parse(await readFile(path.join(sb.cache, "content.json"), "utf8"));
     const doc = cached.documents.find((d) => d.urlId === "HoStile3rd");
     assert.match(doc.text, /write !\[alt\]\(\/api\/files\.get\?key=png-code\) or !\[gone\]\(\/api\/files\.get\?key=missing-code\)\./);

@@ -36,8 +36,15 @@ function sharedTree(share) {
   return { id: "col-" + share.collection.urlId, title: share.collection.name, url: "", children: share.docs.map(node) };
 }
 
-export async function startMock({ port = 0 } = {}) {
-  const calls = { sharesInfo: [], documentsInfo: [], files: [], badRequests: [] };
+// Shares that answer with a fixed status, to test revocation handling.
+for (const status of [401, 403, 404]) SHARES[`status-${status}`] = { shareId: `status-${status}`, forceStatus: status, collection: { name: "x" }, docs: [] };
+
+// startMock({ overrides }) replaces or adds shares for one server instance.
+// startMock().setPrevious({ buildInfo, paths }) serves the "previous site" at <origin>/prev/ for PREVIOUS_SITE_URL.
+export async function startMock({ port = 0, overrides = {} } = {}) {
+  const shares = { ...SHARES, ...overrides };
+  const previous = { buildInfo: undefined, paths: undefined };
+  const calls = { previous: [], sharesInfo: [], documentsInfo: [], files: [], badRequests: [] };
   const flakyHits = new Map();
   let origin = "";
 
@@ -47,6 +54,15 @@ export async function startMock({ port = 0 } = {}) {
       res.writeHead(status, { "content-type": type });
       res.end(typeof body === "string" || Buffer.isBuffer(body) ? body : JSON.stringify(body));
     };
+
+    if (req.method === "GET" && url.pathname.startsWith("/prev/")) {
+      calls.previous.push(url.pathname);
+      const name = url.pathname.slice(6);
+      const v = name === "build-info.json" ? previous.buildInfo : name === "paths.json" ? previous.paths : undefined;
+      if (v === "error") return send(500, "boom", "text/plain");
+      if (v === undefined) return send(404, "nope", "text/plain");
+      return send(200, v);
+    }
 
     if (req.method === "GET" && url.pathname === "/api/files.get") {
       const key = url.searchParams.get("key") ?? "";
@@ -71,7 +87,8 @@ export async function startMock({ port = 0 } = {}) {
       }
       if (url.pathname === "/api/shares.info") {
         calls.sharesInfo.push(body.id);
-        const share = SHARES[body.id];
+        const share = shares[body.id];
+        if (share?.forceStatus) return send(share.forceStatus, { ok: false, error: "x" });
         if (!share) return send(404, { ok: false, error: "not_found", message: "Share not found" });
         if (share.flaky) {
           const n = (flakyHits.get(body.id) ?? 0) + 1;
@@ -91,7 +108,7 @@ export async function startMock({ port = 0 } = {}) {
       }
       if (url.pathname === "/api/documents.info") {
         calls.documentsInfo.push({ id: body.id, shareId: body.shareId, apiVersion: req.headers["x-api-version"] ?? null });
-        const share = SHARES[body.shareId];
+        const share = shares[body.shareId];
         if (!share || !body.shareId) return send(403, { error: "authorization_error" });
         let found = null;
         walk(share.docs, (d) => {
@@ -118,6 +135,7 @@ export async function startMock({ port = 0 } = {}) {
     origin,
     port: server.address().port,
     calls,
+    setPrevious: (p) => Object.assign(previous, p),
     close: () => new Promise((r) => (server.closeAllConnections?.(), server.close(r))),
   };
 }
